@@ -474,7 +474,44 @@ than pretending a partially changed cache is safe.
 Repeat with `--profile` only after measuring normal throughput and VRAM.
 This graph requires validation on actual Windows CUDA hardware; it
 adds persistent cache copies and a private graph pool, so improvement
-and additional VRAM use must be measured.
+and additional VRAM use must be measured. Confirmed on the RTX 4060:
+2 eager decoder frames, 157 decoder replays, 48.441 ms mean,
+52.001 ms p95, 0.826x real-time throughput, and 4,799.2 MiB peak
+allocated. This was functionally correct, but the mean gain versus
+encoder-only was just 0.116 ms and p95 worsened. Keep the decoder graph
+optional; encoder-only is the preferred comparison baseline.
+
+### Experimental MRT3 token graphs
+
+The input RVQ and output codebook embedding functions run between the
+encoder, Depthformer, and decoder. Capture these original stateless
+functions at their stable shapes using the original quantizer and
+arithmetic (including embedding addition order). Startup checks exact
+token and embedding output equality on changing diagnostic tensors.
+The input RVQ retains the original eager prefix until the growing
+encoder window reaches 12 frames; output embeddings can replay on the
+first generated frame. No quantization or input history changes.
+The existing A2A process is used unchanged, with token operations
+temporarily scoped to each single-session process call. The profiler
+also reports `input_rvq` and `output_embeddings` independently, even
+when token graphs are disabled.
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\worker.py --model mrt3 --mrt3-encoder-mode graph --mrt3-token-mode graph
+# Second PowerShell:
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 100 --warmup 60
+```
+
+For a fair test omit the decoder graph flag; its previous measured
+benefit was negligible. Check that the model string contains
+`+ token graphs`. With 160 input frames and 159 generated frames,
+expect 10 eager RVQ calls, 149 RVQ graph replays, and 159 embedding
+graph replays. Repeat with `--profile` to isolate the two token stages.
+The graph defaults to off and has not yet been validated on CUDA
+hardware. If capture/parity fails and CUDA synchronizes, eager token
+ops are retained; otherwise restart with `--mrt3-token-mode eager`.
 
 ## Tests
 

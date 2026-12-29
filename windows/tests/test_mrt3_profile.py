@@ -59,6 +59,20 @@ class ProfileTests(unittest.TestCase):
         profile.finish_frame()
         self.assertEqual(profile.report()["measured_frames"], 0)
 
+    def test_token_stages_included_in_residual_when_enabled(self):
+        engine = Engine()
+        profile = MRT3Profile(engine, lambda: None, warmup=0, include_token_ops=True)
+        def process():
+            profile.call("input_rvq", lambda: None)
+            engine.process(0)
+            profile.call("output_embeddings", lambda: None)
+        profile.call("engine_total", process)
+        profile.finish_frame()
+        report = profile.report()
+        self.assertIn("engine_other_mean_ms", report)
+        self.assertNotIn("RVQ", report["engine_other_includes"])
+        self.assertEqual(set(report["stages"]), set(profile.engine_stages))
+
     def test_residual_omitted_when_stage_counts_differ(self):
         engine = Engine()
         profile = MRT3Profile(engine, lambda: None, warmup=0)

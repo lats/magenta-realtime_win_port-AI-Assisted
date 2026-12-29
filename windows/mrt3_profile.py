@@ -10,13 +10,15 @@ class MRT3Profile(StageProfile):
 
     Attach only after capture/warm-up. These instance-level wrappers leave
     the upstream module and other engines untouched. The total includes
-    the three nested stages; it must not be added to them.
+    its nested stages; it must not be added to them.
     """
 
     ENGINE_STAGES = ("encoder_features", "depthformer", "streaming_decoder")
 
-    def __init__(self, engine, synchronize, warmup=60):
+    def __init__(self, engine, synchronize, warmup=60, include_token_ops=False):
         super().__init__(synchronize, warmup=warmup)
+        self.engine_stages = self.ENGINE_STAGES + (("input_rvq", "output_embeddings") if include_token_ops else ())
+        self.include_token_ops = include_token_ops
         self._wrap(engine.enc, "forward_features", "encoder_features")
         self._wrap(engine, "_lm_step", "depthformer")
         self._wrap(engine.dec, "decode_streaming", "streaming_decoder")
@@ -42,12 +44,13 @@ class MRT3Profile(StageProfile):
             # partially generated frames can have different call counts.
             if n == result["measured_frames"] and all(
                 name in self.stats and self.stats[name][0] == n
-                for name in self.ENGINE_STAGES
+                for name in self.engine_stages
             ):
-                inner = sum(self.stats[name][1] for name in self.ENGINE_STAGES)
+                inner = sum(self.stats[name][1] for name in self.engine_stages)
                 result["engine_other_mean_ms"] = round(max(0.0, elapsed - inner) / n, 3)
                 result["engine_other_includes"] = (
-                    "input transfer/window, RVQ, token conversion, embeddings, "
-                    "output transfer/FIFO, profiling overhead"
+                    "input transfer/window, token conversion, output transfer/FIFO, profiling overhead"
+                    if self.include_token_ops else
+                    "input transfer/window, RVQ, token conversion, embeddings, output transfer/FIFO, profiling overhead"
                 )
         return result

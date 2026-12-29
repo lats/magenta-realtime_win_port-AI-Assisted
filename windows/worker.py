@@ -330,10 +330,36 @@ class MRT3(TorchAdapter):
                     self.torch.cuda.empty_cache()
                 except Exception as exc:
                     raise RuntimeError("CUDA capture failed; restart with --mrt3-decoder-mode eager") from exc
+        token_graphs = None
+        if args.mrt3_token_mode == "graph" and self.engine.graph is not None:
+            from magenta_rt.torch import mrt3_engine
+            from mrt3_token_graphs import MRT3TokenGraphs
+            print("Capturing MRT3 input RVQ and output token embedding graphs...", flush=True)
+            try:
+                token_graphs = MRT3TokenGraphs(self.engine, self.torch, mrt3_engine,
+                                               FRAME_SAMPLES, mrt3_engine.ENCODER_WINDOW)
+            except Exception as exc:
+                print(f"MRT3 token graphs unavailable: {exc}. Trying original token operations.", flush=True)
+            if token_graphs is not None:
+                self.name = self.name.removesuffix(")") + " + token graphs)"
+                print("MRT3 token graphs ready; exact token/embedding parity passed.", flush=True)
+            else:
+                try:
+                    gc.collect()
+                    self.torch.cuda.synchronize()
+                    self.torch.cuda.empty_cache()
+                except Exception as exc:
+                    raise RuntimeError("CUDA capture failed; restart with --mrt3-token-mode eager") from exc
         self.profile = None
         if args.profile:
             from mrt3_profile import MRT3Profile
-            self.profile = MRT3Profile(self.engine, self.torch.cuda.synchronize)
+            self.profile = MRT3Profile(self.engine, self.torch.cuda.synchronize, include_token_ops=True)
+        self.token_ops = None
+        if token_graphs is not None or self.profile is not None:
+            from magenta_rt.torch import mrt3_engine
+            from mrt3_token_graphs import TokenOps
+            self.token_ops = TokenOps(self.engine, mrt3_engine, token_graphs, self.profile)
+            self.engine.process = self.token_ops.process
         self.reset()
         self.report_cuda_memory("MRT3 ready")
 
@@ -350,6 +376,11 @@ class MRT3(TorchAdapter):
             "decoder_eager_frames": (self.decoder_graph.eager_frames if self.decoder_graph
                                      else self.engine.frames_generated),
             "decoder_graph_frames": self.decoder_graph.graph_frames if self.decoder_graph else 0,
+            "token_mode": "CUDA graph" if self.token_ops and self.token_ops.graphs else "eager",
+            **(self.token_ops.report() if self.token_ops else {
+                "rvq_eager_frames": self.engine.frames_generated, "rvq_graph_frames": 0,
+                "embedding_eager_frames": self.engine.frames_generated, "embedding_graph_frames": 0,
+            }),
         }, indent=2), flush=True)
         if self.profile and self.profile.frames > self.profile.warmup:
             print(json.dumps(self.profile.report(), indent=2), flush=True)
@@ -363,6 +394,8 @@ class MRT3(TorchAdapter):
             self.encoder_graph.reset()
         if self.decoder_graph:
             self.decoder_graph.reset()
+        if self.token_ops:
+            self.token_ops.reset()
         if self.profile:
             self.profile.reset()
 
@@ -428,6 +461,8 @@ def main():
                         help="Original MRT3 encoder (default) or experimental fixed-window CUDA graph")
     parser.add_argument("--mrt3-decoder-mode", choices=("eager", "graph"), default="eager",
                         help="Original MRT3 decoder (default) or experimental stateful CUDA graph")
+    parser.add_argument("--mrt3-token-mode", choices=("eager", "graph"), default="eager",
+                        help="Original token ops or experimental exact RVQ/embedding CUDA graphs")
     parser.add_argument("--mrt2-load", choices=("auto", "cpu", "direct"), default="auto",
                         help="Auto CPU-stages Base before BF16 CUDA transfer; Small loads directly")
     parser.add_argument("--mrt2-mode", choices=("streaming", "reference", "graph"), default="streaming",
@@ -435,8 +470,8 @@ def main():
     parser.add_argument("--profile", action="store_true",
                         help="Print synchronized MRT2 streaming or MRT3 stage timings at session end")
     args = parser.parse_args()
-    if (args.mrt3_encoder_mode == "graph" or args.mrt3_decoder_mode == "graph") and (args.model != "mrt3" or args.eager):
-        parser.error("MRT3 encoder/decoder graph modes require --model mrt3 without --eager")
+    if "graph" in (args.mrt3_encoder_mode, args.mrt3_decoder_mode, args.mrt3_token_mode) and (args.model != "mrt3" or args.eager):
+        parser.error("MRT3 encoder/decoder/token graph modes require --model mrt3 without --eager")
     if os.name == "nt" and args.model != "echo":
         # Protect direct worker launches too, not only the PowerShell setup.
         from storage import configure_storage, d_path
