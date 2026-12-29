@@ -57,6 +57,12 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(report["active_measured_frames"], 5)
         self.assertEqual(report["peak"], 0.125)
 
+    def test_paced_echo_measurement(self):
+        report = self.run_benchmark(worker.Echo(), "echo", paced=True)
+        self.assertTrue(report["paced"])
+        self.assertGreaterEqual(report["measurement_seconds"], 0.15)
+        self.assertTrue(report["functional_pass"])
+
     def test_model_startup_silence(self):
         report = self.run_benchmark(FakeModel(0.5), "mrt2_small")
         self.assertTrue(report["functional_pass"])

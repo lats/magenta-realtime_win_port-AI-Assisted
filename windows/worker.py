@@ -130,6 +130,13 @@ class TorchAdapter:
         self.tokens = None
         print(f"CUDA: {torch.cuda.get_device_name(0)}, PyTorch {torch.__version__}", flush=True)
 
+    def report_cuda_memory(self, phase):
+        from model_loading import cuda_memory_report
+        try:
+            print(json.dumps(cuda_memory_report(self.torch, phase), indent=2), flush=True)
+        except Exception as exc:
+            print(f"CUDA memory counters unavailable: {exc}", flush=True)
+
     def style(self, prompt):
         if prompt != self.prompt:
             if not prompt:
@@ -172,7 +179,13 @@ class MRT2(TorchAdapter):
             raise ValueError("MRT2 requires --assets-root.")
         require_files(args.assets_root / "checkpoints", [args.model + ".safetensors"])
         paths.set_magenta_home(args.assets_root)
-        self.model = MagentaRT2(size=args.model, device="cuda", dtype=self.torch.bfloat16, compile=False)
+        from model_loading import load_mrt2
+        strategy = args.mrt2_load
+        if strategy == "auto":
+            strategy = "cpu" if args.model == "mrt2_base" else "direct"
+        print(f"Loading {args.model} with {strategy} BF16 loading...", flush=True)
+        self.model = load_mrt2(MagentaRT2, self.torch, args.model, strategy)
+        self.report_cuda_memory("MRT2 model loaded")
         self.float_to_int16 = _float_to_int16
         self.stream = None
         self.state = None
@@ -208,6 +221,7 @@ class MRT2(TorchAdapter):
                 self.name = args.model + " (streaming eager)"
         else:
             self.name = args.model + " (eager reference)"
+        self.report_cuda_memory("MRT2 ready")
 
     def reset(self):
         self.state = None
@@ -217,6 +231,7 @@ class MRT2(TorchAdapter):
     def report_session(self):
         if self.stream is not None:
             self.stream.report()
+        self.report_cuda_memory("MRT2 session ended")
 
     def process(self, meta, pcm):
         # MRT2 is note/style-to-audio; PCM only clocks the session.
@@ -317,6 +332,8 @@ def main():
     parser.add_argument("--musiccoca-dir", type=Path)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--eager", action="store_true", help="Disable MRT3 CUDA graph capture")
+    parser.add_argument("--mrt2-load", choices=("auto", "cpu", "direct"), default="auto",
+                        help="Auto CPU-stages Base before BF16 CUDA transfer; Small loads directly")
     parser.add_argument("--mrt2-mode", choices=("streaming", "reference", "graph"), default="streaming",
                         help="Streaming eager (default), experimental CUDA graph, or original generate() reference")
     parser.add_argument("--profile", action="store_true",

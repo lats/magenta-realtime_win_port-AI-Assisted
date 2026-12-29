@@ -254,9 +254,54 @@ silently continuing from an invalid cache.
 Use a separate run with `--profile` only if needed; the graph profiler
 excludes the first 60 steps in MRT2 Small. For a longer fair eager-vs-graph
 comparison, also set the smoke-test warm-up to 60 in streaming eager mode.
-Graph mode is experimental and opt-in, and has not yet been tested against
-the Windows CUDA driver. Capture may increase VRAM and startup time.
+Graph mode is opt-in; capture may increase VRAM and startup time.
+Confirmed on Windows / RTX 4060: the graph entered after 42 eager frames,
+then completed 118 graph frames. With 60 warm-up and 100 measured frames:
+mean 15.279 ms, p95 18.209 ms, p99 18.861 ms, zero over-budget frames,
+2.618x real-time throughput, and 100/100 active frames. These are short,
+unpaced worker measurements, not yet a DAW or sustained playback test.
 The default remains the verified incremental eager path.
+
+For a sustained real-time-clocked diagnostic (about 60 seconds after
+warm-up), keep the Small graph worker running and use:
+
+```powershell
+py -3.12 .\windows\smoke_test.py --expect-model mrt2_small --frames 1500 --warmup 60 --paced
+```
+
+### MRT2 Base on an 8 GiB GPU
+
+The upstream MRT2 constructor first moves its entropy model to the
+requested device in FP32 and then casts to BF16. The 2.4B Base variant
+can therefore exceed 8 GiB during initial loading. The Windows worker now
+CPU-stages Base using the original checkpoint loader and moves the
+already-converted BF16 model, decoder and quantizer to CUDA. Small's
+original direct loading path is retained. Use `--mrt2-load cpu` to request
+CPU staging for either model, and `--mrt2-load direct` to override on a
+larger GPU. This reduces transient VRAM pressure but does not guarantee
+that Base graph capture or real-time inference will fit. Host RAM/disk
+requirements are higher; close other memory-intensive applications.
+
+Use the same pinned official repository revision as Small; Base's raw
+checkpoint is approximately 9.84 GB:
+
+```powershell
+$Py = ".\windows\.venv\Scripts\python.exe"
+$Assets = Join-Path $env:LOCALAPPDATA "MagentaRTWindows\assets"
+& $Py -c "import sys; from huggingface_hub import hf_hub_download; hf_hub_download('google/magenta-realtime-2', 'checkpoints/mrt2_base.safetensors', revision='010aa0dcb0dfd27b24f0ad07b4dad63e8f9521cc', local_dir=sys.argv[1])" $Assets
+$Expected = "60f3e813d9da4a41a166c734a3074e6d54254c2fc14b0817bad6b8d25cddc044"
+if ((Get-FileHash (Join-Path $Assets "checkpoints\mrt2_base.safetensors") -Algorithm SHA256).Hash -ne $Expected) { throw "MRT2 Base checkpoint hash mismatch" }
+& $Py .\windows\worker.py --model mrt2_base --assets-root $Assets --mrt2-mode graph
+# second terminal:
+py -3.12 .\windows\smoke_test.py --expect-model mrt2_base --frames 100 --warmup 60
+```
+
+Stop the Small worker first, so both models do not occupy VRAM. The
+worker prints PyTorch process allocated/reserved/peak memory and total
+device free memory after loading, capture, and the session. If capture
+fails or runs out of VRAM, retry `--mrt2-mode streaming` after restarting.
+Base's CPU staging is source-audited and mock-tested, not yet validated
+with the large checkpoint on the RTX 4060.
 
 ## Tests
 

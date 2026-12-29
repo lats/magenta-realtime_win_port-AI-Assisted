@@ -47,7 +47,7 @@ def exchange(sock, seq, prompt, pcm):
     return model, result, elapsed
 
 
-def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0):
+def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0, paced=False):
     if frames < 1 or warmup < 0 or timeout <= 0 or not math.isfinite(timeout):
         raise ValueError("Invalid frame count, warm-up or timeout")
     if len(prompt.encode("utf-8")) > 4096:
@@ -60,11 +60,21 @@ def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0)
     first_active = None
     peak = 0.0
     observed = None
+    measurement_start = None
 
     with socket.create_connection(address, timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         for i in range(warmup + frames):
+            if i == warmup:
+                measurement_start = time.perf_counter()
+            if paced and i >= warmup:
+                # Fixed session clock: requests after warm-up are spaced at
+                # 25 Hz if the worker is timely. Late frames are not skipped.
+                target = measurement_start + (i - warmup) * FRAME_MS / 1000
+                delay = target - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
             model, result, duration = exchange(sock, i + 1, prompt, pcm)
             if model.split(" ", 1)[0].lower() != expected:
                 raise RuntimeError(f"Expected {expected}, worker returned {model}")
@@ -83,12 +93,15 @@ def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0)
                 durations.append(duration)
                 peak = max(peak, frame_peak)
                 active += int(frame_peak > ACTIVE_PEAK)
+        measurement_seconds = time.perf_counter() - measurement_start
 
     mean = statistics.mean(durations)
     return {
         "model": observed,
         "frames": frames,
         "warmup_frames": warmup,
+        "paced": paced,
+        "measurement_seconds": round(measurement_seconds, 3),
         "first_active_frame": first_active,
         "active_measured_frames": active,
         "peak": round(peak, 8),
@@ -112,10 +125,11 @@ def main():
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--prompt", default="", help="Optional style text; needs MusicCoCa resources")
     parser.add_argument("--timeout", type=float, default=15.0, help="Seconds per socket operation")
+    parser.add_argument("--paced", action="store_true", help="Clock measured requests at 25 Hz")
     args = parser.parse_args()
     try:
         report = benchmark((worker.HOST, worker.PORT), args.expect_model,
-                           args.frames, args.warmup, args.prompt, args.timeout)
+                           args.frames, args.warmup, args.prompt, args.timeout, args.paced)
     except (OSError, EOFError, ValueError, RuntimeError, struct.error) as exc:
         print(f"Smoke test failed: {exc}", file=sys.stderr)
         return 1
