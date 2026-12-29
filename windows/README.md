@@ -432,6 +432,50 @@ This optimization is opt-in and must be validated on Windows/CUDA.
 It does not eliminate the repeated convolutional work or guarantee the
 40 ms overall target. Reconnection preserves the original eager prefix.
 
+Verified on Windows / RTX 4060: 10 eager encoder calls and 149 graph
+replays out of 160 input frames, 100/100 measured output frames active.
+The encoder stage fell from 9.150 to 2.752 ms (synchronized profile).
+Unprofiled mean 48.557 ms, p95 50.522 ms, p99 51.755 ms, 0.824x
+real-time throughput and 4,783.2 MiB peak process allocated. The
+remaining profiled decoder cost was 10.556 ms, Depthformer 38.162 ms.
+
+### Experimental MRT3 streaming decoder CUDA graph
+
+The pinned streaming decoder already avoids re-decoding audio history.
+Its state dictionary is updated with new tensor views on every call,
+so directly capturing its Python method would replay stale cache
+addresses. The experimental graph calls the original decoder with a
+working dictionary and records copies of every updated convolution
+cache and iSTFT overlap tail into persistent graph-owned buffers.
+The actual first two decoder calls still run eagerly, including
+lookahead and tail initialization. At transition the real cache values
+are copied to the graph. Startup validates audio and every cache tensor
+against the original decoder across multiple changing diagnostic
+inputs and two independent state prefixes. Precision and lookahead
+remain unchanged.
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\worker.py --model mrt3 --mrt3-encoder-mode graph --mrt3-decoder-mode graph
+# In a second PowerShell:
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 100 --warmup 60
+```
+
+Check that the model string reports `MRT3 (CUDA graph + encoder graph + decoder graph)`.
+With 160 input frames, 159 generated frames, expect 2 eager decoder
+calls and 157 decoder graph replays; the first encoder input does not
+invoke the decoder. The encoder transition is unchanged. Both graph
+optimizations are opt-in and can be enabled independently.
+A startup capture/parity error falls back to the original decoder
+if CUDA synchronizes; for an unusable CUDA context, restart with
+`--mrt3-decoder-mode eager`. A replay failure ends the session rather
+than pretending a partially changed cache is safe.
+Repeat with `--profile` only after measuring normal throughput and VRAM.
+This graph requires validation on actual Windows CUDA hardware; it
+adds persistent cache copies and a private graph pool, so improvement
+and additional VRAM use must be measured.
+
 ## Tests
 
 Portable core with no JUCE or inference dependency:
