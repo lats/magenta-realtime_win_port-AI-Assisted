@@ -8,24 +8,35 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HOST, PORT = "127.0.0.1", 48329
 FRAME_SAMPLES = 1920
 FRAME_BYTES = FRAME_SAMPLES * 2 * 4
 MAX_META = 65536
+SOCKET_POLL_INTERVAL = 0.25  # Bound blocking Winsock calls so Ctrl+C can be handled.
+SESSION_IDLE_TIMEOUT = 15.0
 TORCH_COMMIT = "a67c9901523efaeb0b7fae3943547e0e809c0341"
 
 
-def recv_exact(sock, size, allow_eof=False):
+def recv_exact(sock, size, allow_eof=False, *, idle_timeout=None):
     buf = bytearray()
+    deadline = None if idle_timeout is None else time.monotonic() + idle_timeout
     while len(buf) < size:
-        data = sock.recv(size - len(buf))
+        try:
+            data = sock.recv(size - len(buf))
+        except socket.timeout:
+            if deadline is None or time.monotonic() >= deadline:
+                raise
+            continue
         if not data:
             if allow_eof and not buf:
                 return None
             raise EOFError("Truncated frame")
         buf.extend(data)
+        if idle_timeout is not None:
+            deadline = time.monotonic() + idle_timeout
     return bytes(buf)
 
 
@@ -52,14 +63,14 @@ def validate(meta):
 
 
 def read_request(sock):
-    header = recv_exact(sock, 8, allow_eof=True)
+    header = recv_exact(sock, 8, allow_eof=True, idle_timeout=SESSION_IDLE_TIMEOUT)
     if header is None:
         return None
     magic, length = struct.unpack("<4sI", header)
     if magic != b"MRT1" or not 0 < length <= MAX_META:
         raise ValueError("Invalid request header")
-    meta = json.loads(recv_exact(sock, length).decode("utf-8"))
-    pcm = recv_exact(sock, FRAME_BYTES)
+    meta = json.loads(recv_exact(sock, length, idle_timeout=SESSION_IDLE_TIMEOUT).decode("utf-8"))
+    pcm = recv_exact(sock, FRAME_BYTES, idle_timeout=SESSION_IDLE_TIMEOUT)
     return meta, pcm
 
 
@@ -67,7 +78,20 @@ def reply(sock, meta, pcm=b""):
     payload = json.dumps(meta, ensure_ascii=True, allow_nan=False).encode("utf-8")
     if not 0 < len(payload) <= MAX_META:
         raise ValueError("Invalid response metadata length")
-    sock.sendall(struct.pack("<4sI", b"MRO1", len(payload)) + payload + pcm)
+    # Retain the session idle timeout across short, interruptible socket waits.
+    remaining = memoryview(struct.pack("<4sI", b"MRO1", len(payload)) + payload + pcm)
+    deadline = time.monotonic() + SESSION_IDLE_TIMEOUT
+    while remaining:
+        try:
+            sent = sock.send(remaining)
+        except socket.timeout:
+            if time.monotonic() >= deadline:
+                raise
+            continue
+        if sent == 0:
+            raise EOFError("Connection closed during response")
+        remaining = remaining[sent:]
+        deadline = time.monotonic() + SESSION_IDLE_TIMEOUT
 
 
 class Echo:
@@ -209,7 +233,7 @@ class MRT3(TorchAdapter):
 
 def serve_connection(sock, backend):
     backend.reset()
-    sock.settimeout(15.0)
+    sock.settimeout(SOCKET_POLL_INTERVAL)
     while True:
         request = read_request(sock)
         if request is None:
@@ -243,9 +267,13 @@ def main():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((HOST, PORT))
         listener.listen(1)
+        listener.settimeout(SOCKET_POLL_INTERVAL)
         print(f"{backend.name}: listening on {HOST}:{PORT} (one client at a time)", flush=True)
         while True:
-            conn, addr = listener.accept()
+            try:
+                conn, addr = listener.accept()
+            except socket.timeout:
+                continue
             with conn:
                 print(f"Client connected: {addr}", flush=True)
                 try:
@@ -259,4 +287,4 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        pass
+        print("\nWorker stopped.", flush=True)
