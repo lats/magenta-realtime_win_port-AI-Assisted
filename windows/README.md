@@ -644,6 +644,67 @@ unrelated implementation. Real weights, calibrated activation/quality
 checks, and a paced audio benchmark are still required before any
 quantized mode can become a real-time option.
 
+Measured on RTX 4060: all graph modes succeeded. Native, unpadded
+FP8 dynamic M=2 projected 18.107 ms versus 25.722 ms BF16 (7.615 ms
+saved, 1.421x projection speedup); the temporal/conditioning group
+accounted for 6.7743 ms of that projected saving. Padded FP8 lost
+performance and INT8 dynamic saved only 1.159 ms overall. The
+prequantized FP8 lower bound is not an inference mode.
+
+### Experimental native FP8 MRT3 conditioning/temporal inference
+
+Select `--mrt3-fp8-mode temporal` to convert the self/cross-attention
+and FFN projection weights in the ten conditioning and ten temporal
+blocks. This targets the largest measured saving while leaving the
+six autoregressive depth blocks, embeddings, output head and audio
+codec in their existing precisions. Alternative `temporal-ffn` converts
+only the 40 FFN matrices; the default `bf16` changes nothing.
+
+The model uses tensor-scaled E4M3 FP8 weights and dynamically scaled
+two-row E4M3 activations with BF16 output via native PyTorch
+`_scaled_mm`. The FP8 weight's column-major layout and scalar scales
+are retained on CUDA. Q/K/V maintain separate weight scales but reuse
+the quantized activation when the original attention code uses the
+same input tensor; cross-attention K/V share their source activation.
+The Python cache is scoped to a single temporal call and empty
+outside it; CUDA graph replay uses freshly calculated activations.
+The original BF16 parameter storage is replaced one matrix at a time,
+rather than keeping another multi-GiB GPU copy. The model still uses
+its original BF16 KV caches and biases. The in-memory model is
+inference-only, not a checkpoint export; no checkpoint is changed.
+
+Before any replacement, capture four deterministic BF16 model frames.
+During conversion compare every real checkpoint matrix against its
+BF16 projection (relative RMSE <= 0.12, cosine >= 0.985). After
+conversion, compare temporal features and active codebook logits on
+teacher-forced sequential reference histories (each frame relative
+RMSE <= 0.25, cosine >= 0.95). Report independent, same-seed sample
+token agreement, but do not demand identical tokens from a lossy
+precision mode. Non-finite or severe numerical divergence stops
+startup. These diagnostic thresholds are provisional, not evidence
+of perceptual audio equivalence or long-session stability.
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\worker.py --model mrt3 --mrt3-fp8-mode temporal --mrt3-encoder-mode graph --mrt3-token-mode graph --mrt3-logit-mode sliced --mrt3-qkv-mode fused
+# Second PowerShell:
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 100 --warmup 60
+```
+
+Keep the decoder eager for comparison against 47.253 ms mean and
+49.602 ms p95 BF16. Send the `MRT3 FP8 startup comparison` JSON,
+`MRT3 FP8 weights ready` memory counters, session report and smoke
+test output. Expect 160 converted projections and approximately
+2,040 MiB less selected weight storage for temporal mode (scales and
+graph pools are additional); FFN-only should convert 40 projection
+matrices and reduce selected weight storage by 960 MiB. Actual CUDA
+usage and performance remain to be measured. If setup or graph
+capture fails, the worker exits rather than using a partial conversion;
+restart with `--mrt3-fp8-mode temporal-ffn` or `--mrt3-fp8-mode bf16`.
+No extra packages, downloads, or files on C: are needed. Run the
+normal benchmark first, then repeat with `--profile`.
+
 ## Tests
 
 Portable core with no JUCE or inference dependency:

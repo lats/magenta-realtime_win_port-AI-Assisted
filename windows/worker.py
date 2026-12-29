@@ -268,6 +268,20 @@ class MRT3(TorchAdapter):
         models = load_mrt3(load_models, self.torch, args.model_dir,
                            args.mrt3_checkpoint, args.mrt3_encoder)
         self.report_cuda_memory("MRT3 model loaded")
+        self.fp8 = None
+        if args.mrt3_fp8_mode != "bf16":
+            from magenta_rt.torch.mrt3 import build_conditioning
+            from mrt3_fp8 import MRT3FP8
+            print(f"Preparing experimental MRT3 FP8 mode {args.mrt3_fp8_mode} and checking actual checkpoint projections...", flush=True)
+            try:
+                self.fp8 = MRT3FP8(self.torch, models[0], build_conditioning, args.mrt3_fp8_mode)
+            except Exception as exc:
+                raise RuntimeError("MRT3 FP8 setup failed; restart with --mrt3-fp8-mode bf16 "
+                                   "or try temporal-ffn. No checkpoint was modified.") from exc
+            gc.collect()
+            self.torch.cuda.synchronize()
+            self.torch.cuda.empty_cache()
+            self.report_cuda_memory("MRT3 FP8 weights ready")
         self.qkv_fusion = None
         if args.mrt3_qkv_mode == "fused":
             from mrt3_qkv import MRT3FusedQKV
@@ -314,6 +328,9 @@ class MRT3(TorchAdapter):
             except Exception as exc:
                 if args.eager:
                     raise
+                if self.fp8 is not None:
+                    raise RuntimeError("MRT3 FP8 CUDA graph capture failed; restart with "
+                                       "--mrt3-fp8-mode bf16 or use --eager for diagnostics") from exc
                 print(f"CUDA graph warm-up failed: {exc}. Trying eager mode.", flush=True)
                 self.engine = None
             if self.engine is None:
@@ -322,6 +339,8 @@ class MRT3(TorchAdapter):
                 self.engine = A2AEngine(*models, use_graph=False)
                 self.engine.capture()
                 self.name = "MRT3 (eager fallback)"
+        if self.fp8 is not None:
+            self.name = self.name.removesuffix(")") + f" + FP8 {self.fp8.mode})"
         if self.qkv_fusion is not None:
             self.name = self.name.removesuffix(")") + " + fused depth QKV)"
         if self.logit_slice is not None:
@@ -410,6 +429,7 @@ class MRT3(TorchAdapter):
             "generated_frames": self.engine.frames_generated,
             "logit_mode": "sliced" if self.logit_slice is not None else "full",
             "qkv_mode": "fused" if self.qkv_fusion is not None else "separate",
+            "fp8_mode": self.fp8.mode if self.fp8 is not None else "bf16",
             "encoder_mode": "CUDA graph" if self.encoder_graph else "eager",
             "encoder_eager_frames": (self.encoder_graph.eager_frames if self.encoder_graph
                                      else self.engine.frames_generated),
@@ -505,6 +525,8 @@ def main():
                         help="Original MRT3 decoder (default) or experimental stateful CUDA graph")
     parser.add_argument("--mrt3-token-mode", choices=("eager", "graph"), default="eager",
                         help="Original token ops or experimental exact RVQ/embedding CUDA graphs")
+    parser.add_argument("--mrt3-fp8-mode", choices=("bf16", "temporal", "temporal-ffn"), default="bf16",
+                        help="Original BF16 or experimental FP8 conditioning/temporal projections")
     parser.add_argument("--mrt3-qkv-mode", choices=("separate", "fused"), default="separate",
                         help="Original depth Q/K/V projections or experimental packed BF16 depth QKV")
     parser.add_argument("--mrt3-logit-mode", choices=("full", "sliced"), default="full",
@@ -516,6 +538,8 @@ def main():
     parser.add_argument("--profile", action="store_true",
                         help="Print synchronized MRT2 streaming or MRT3 stage timings at session end")
     args = parser.parse_args()
+    if args.mrt3_fp8_mode != "bf16" and args.model != "mrt3":
+        parser.error("--mrt3-fp8-mode requires --model mrt3")
     if args.mrt3_qkv_mode == "fused" and args.model != "mrt3":
         parser.error("--mrt3-qkv-mode fused requires --model mrt3")
     if args.mrt3_logit_mode == "sliced" and args.model != "mrt3":
