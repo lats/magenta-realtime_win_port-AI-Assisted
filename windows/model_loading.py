@@ -25,6 +25,27 @@ def load_mrt2(factory, torch, size, strategy="auto"):
     return model
 
 
+def load_mrt3(factory, torch, model_dir=None, checkpoint=None, encoder=None):
+    """Use the pinned fork's raw checkpoint mapper or converted weights loader."""
+    raw = checkpoint is not None or encoder is not None
+    if raw:
+        if model_dir is not None or checkpoint is None or encoder is None:
+            raise ValueError("Provide either --model-dir or both --mrt3-checkpoint and --mrt3-encoder")
+        for path in (checkpoint, encoder):
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        # The upstream loader maps the official tensor names on CPU and
+        # transfers BF16 Depthformer weights and FP32 codec to CUDA.
+        return factory(None, device="cuda", dtype=torch.bfloat16,
+                       jax_checkpoint=str(checkpoint), encoder_path=str(encoder))
+    if model_dir is None:
+        raise ValueError("Provide --model-dir or both --mrt3-checkpoint and --mrt3-encoder")
+    for filename in ("mrt3_base.safetensors", "spectrostream.safetensors"):
+        if not (model_dir / filename).is_file():
+            raise FileNotFoundError(model_dir / filename)
+    return factory(str(model_dir), device="cuda", dtype=torch.bfloat16)
+
+
 def cuda_memory_report(torch, phase):
     """Process allocator counters and device-wide free/total from CUDA."""
     free, total = torch.cuda.mem_get_info()

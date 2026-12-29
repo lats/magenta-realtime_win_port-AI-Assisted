@@ -47,14 +47,26 @@ def exchange(sock, seq, prompt, pcm):
     return model, result, elapsed
 
 
+def input_frame(expected):
+    if expected == "echo":
+        return struct.pack("<f", 0.125) * (worker.FRAME_BYTES // 4)
+    if expected == "mrt3":
+        # A deterministic, low-amplitude 1 kHz diagnostic signal. Exactly
+        # 40 cycles per 1920-sample frame: no discontinuity at frame boundaries.
+        mono = [0.125 * math.sin(2 * math.pi * 1000 * i / 48000)
+                for i in range(worker.FRAME_SAMPLES)]
+        return struct.pack("<" + "ff" * len(mono), *(v for x in mono for v in (x, x)))
+    return bytes(worker.FRAME_BYTES)
+
+
 def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0, paced=False):
     if frames < 1 or warmup < 0 or timeout <= 0 or not math.isfinite(timeout):
         raise ValueError("Invalid frame count, warm-up or timeout")
     if len(prompt.encode("utf-8")) > 4096:
         raise ValueError("Prompt exceeds the worker limit (4096 UTF-8 bytes)")
-    # Echo verifies exact PCM loopback; MRT2 ignores input and generates from
-    # its own state. Notes are masked: this is an unconditioned model check.
-    pcm = struct.pack("<f", 0.125) * (worker.FRAME_BYTES // 4) if expected == "echo" else bytes(worker.FRAME_BYTES)
+    # Echo checks exact loopback; MRT2 is autonomous; MRT3 needs input audio.
+    # Notes are masked and the default style is unconditioned.
+    pcm = input_frame(expected)
     durations = []
     active = 0
     first_active = None
@@ -120,7 +132,7 @@ def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--expect-model", choices=("echo", "mrt2_small", "mrt2_base"), default="mrt2_small")
+    parser.add_argument("--expect-model", choices=("echo", "mrt2_small", "mrt2_base", "mrt3"), default="mrt2_small")
     parser.add_argument("--frames", type=int, default=100, help="Measured frames after warm-up")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--prompt", default="", help="Optional style text; needs MusicCoCa resources")

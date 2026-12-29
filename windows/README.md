@@ -300,8 +300,47 @@ Stop the Small worker first, so both models do not occupy VRAM. The
 worker prints PyTorch process allocated/reserved/peak memory and total
 device free memory after loading, capture, and the session. If capture
 fails or runs out of VRAM, retry `--mrt2-mode streaming` after restarting.
-Base's CPU staging is source-audited and mock-tested, not yet validated
-with the large checkpoint on the RTX 4060.
+Confirmed on Windows / RTX 4060: Base CPU staging and graph capture fit,
+with 4,785.6 MiB peak allocated and 2,135 MiB free device memory at
+session end. After 60 warm-up frames, the 100-frame test measured
+63.279 ms mean, 64.057 ms p95, 100/100 active output frames, and
+0.632x real-time throughput. Base is functional but not real-time on
+this GPU. Small's 1,500-frame paced test measured 17.073 ms mean,
+18.249 ms p95 and zero over-budget frames.
+
+To identify Base's bottleneck, restart the Base graph worker with
+`--profile` and repeat the 100-frame smoke test with 60 warm-up frames.
+Use the synchronized stage breakdown rather than the profiled total
+for prioritizing optimization.
+
+## MRT3 audio-to-audio diagnostic
+
+MRT3 uses an incoming 48 kHz stereo audio stream. The pinned PyTorch fork
+can load Google's raw MRT3 checkpoint and encoder directly without
+installing JAX or downloading a third-party conversion. The loader maps
+the checkpoint on CPU, then transfers the BF16 Depthformer and native
+codec to CUDA. The existing `--model-dir` converted-weights option remains
+supported. Stop other inference workers before starting MRT3.
+
+```powershell
+$Py = ".\windows\.venv\Scripts\python.exe"
+$MRT3Assets = Join-Path $env:LOCALAPPDATA "MagentaRTWindows\mrt3"
+& $Py -c "import sys; from huggingface_hub import hf_hub_download; [hf_hub_download('google/magenta-realtime-3', f, revision='b4eaeb3df0d2ff37e5b48aa0a98d3c89f0c69007', local_dir=sys.argv[1]) for f in ['checkpoints/mrt3_base.safetensors','resources/spectrostream/encoder.safetensors']]" $MRT3Assets
+& $Py .\windows\worker.py --model mrt3 --mrt3-checkpoint (Join-Path $MRT3Assets "checkpoints\mrt3_base.safetensors") --mrt3-encoder (Join-Path $MRT3Assets "resources\spectrostream\encoder.safetensors")
+# In a separate PowerShell at the repository root after the worker listens:
+py -3.12 .\windows\smoke_test.py --expect-model mrt3 --frames 100 --warmup 60
+```
+
+The above uses the official repository's checkpoint release revision; the
+test stimulus is a low-amplitude stereo 1 kHz diagnostic tone, not music.
+It checks valid response frames, non-silence and throughput, not
+accompaniment quality. The worker prints memory counters and graph mode
+at startup and session end. No additional dependencies are required
+beyond the existing Windows worker setup. Actual MRT3 Windows / RTX 4060
+loading, capture and latency still need validation. If graph capture
+fails, restart with `--eager` to isolate inference from graph capture.
+Do not assume MRT2's graph performance carries over to MRT3, since the
+latter also encodes live audio.
 
 ## Tests
 
@@ -320,8 +359,9 @@ in-place stereo output, and basic input/output handling. Python tests cover
 echo, fragmented TCP reads, malformed metadata, and truncated frames.
 The C++ portable tests and Python protocol tests passed on Linux, and the
 first GitHub Actions MSVC build (Standalone and VST3) and core tests passed.
-Actual Windows DAW loading, CUDA inference, and sustained performance remain
-to be validated; this diagnostic is tested with echo and simulated models.
+Windows CUDA inference and sustained MRT2 Small worker performance are
+validated on the RTX 4060. Actual Windows DAW loading, MRT3 inference and
+end-to-end audio latency remain to be validated.
 
 ## Remaining steps toward full function
 

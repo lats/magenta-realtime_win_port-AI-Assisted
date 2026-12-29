@@ -263,12 +263,16 @@ class MRT3(TorchAdapter):
         super().__init__(args)
         from magenta_rt.torch.mrt3_engine import A2AEngine, load_models
 
-        require_files(args.model_dir, ["mrt3_base.safetensors", "spectrostream.safetensors"])
-        models = load_models(str(args.model_dir), device="cuda", dtype=self.torch.bfloat16)
+        from model_loading import load_mrt3
+        models = load_mrt3(load_models, self.torch, args.model_dir,
+                           args.mrt3_checkpoint, args.mrt3_encoder)
+        self.report_cuda_memory("MRT3 model loaded")
         with self.torch.no_grad():
             self.engine = A2AEngine(*models, use_graph=not args.eager)
             try:
                 self.engine.capture()
+                if self.engine.graph is None and not args.eager:
+                    raise RuntimeError("No MRT3 CUDA graph was captured")
                 self.name = "MRT3 (eager)" if args.eager else "MRT3 (CUDA graph)"
             except Exception as exc:
                 if args.eager:
@@ -282,6 +286,15 @@ class MRT3(TorchAdapter):
                 self.engine.capture()
                 self.name = "MRT3 (eager fallback)"
         self.reset()
+        self.report_cuda_memory("MRT3 ready")
+
+    def report_session(self):
+        print(json.dumps({
+            "mode": self.name,
+            "input_frames": self.engine.frames_in,
+            "generated_frames": self.engine.frames_generated,
+        }, indent=2), flush=True)
+        self.report_cuda_memory("MRT3 session ended")
 
     def reset(self):
         self.engine.reset()
@@ -328,7 +341,9 @@ def main():
     parser.add_argument("--model", choices=("echo", "mrt2_small", "mrt2_base", "mrt3"), default="echo")
     parser.add_argument("--torch-repo", type=Path, default=Path(__file__).parent / ".deps" / "torch")
     parser.add_argument("--assets-root", type=Path)
-    parser.add_argument("--model-dir", type=Path)
+    parser.add_argument("--model-dir", type=Path, help="Directory containing converted MRT3 weights")
+    parser.add_argument("--mrt3-checkpoint", type=Path, help="Official MRT3 raw checkpoint safetensors")
+    parser.add_argument("--mrt3-encoder", type=Path, help="Official MRT3 SpectroStream encoder safetensors")
     parser.add_argument("--musiccoca-dir", type=Path)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--eager", action="store_true", help="Disable MRT3 CUDA graph capture")
@@ -339,6 +354,9 @@ def main():
     parser.add_argument("--profile", action="store_true",
                         help="Print synchronized MRT2 streaming stage timings at session end")
     args = parser.parse_args()
+    if args.mrt3_checkpoint is not None or args.mrt3_encoder is not None:
+        if args.model != "mrt3" or args.model_dir is not None or args.mrt3_checkpoint is None or args.mrt3_encoder is None:
+            parser.error("--mrt3-checkpoint and --mrt3-encoder must be used together with --model mrt3, without --model-dir")
     if args.profile and (not args.model.startswith("mrt2_") or args.mrt2_mode == "reference"):
         parser.error("--profile requires MRT2 streaming or graph mode")
     backend = Echo() if args.model == "echo" else MRT3(args) if args.model == "mrt3" else MRT2(args)

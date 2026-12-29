@@ -57,6 +57,24 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(report["active_measured_frames"], 5)
         self.assertEqual(report["peak"], 0.125)
 
+    def test_mrt3_receives_non_silent_stereo_input(self):
+        class InputCheck:
+            name = "MRT3 (CUDA graph)"
+            def reset(self):
+                self.inputs = []
+            def process(self, meta, pcm):
+                self.inputs.append(pcm)
+                return pcm
+        backend = InputCheck()
+        report = self.run_benchmark(backend, "mrt3")
+        self.assertTrue(report["functional_pass"])
+        self.assertEqual(len(backend.inputs), 9)
+        self.assertEqual(len(set(backend.inputs)), 1)
+        values = struct.unpack("<" + "f" * (worker.FRAME_BYTES // 4), backend.inputs[0])
+        self.assertAlmostEqual(max(values), 0.125)
+        self.assertAlmostEqual(min(values), -0.125)
+        self.assertEqual(values[::2], values[1::2])
+
     def test_paced_echo_measurement(self):
         report = self.run_benchmark(worker.Echo(), "echo", paced=True)
         self.assertTrue(report["paced"])
