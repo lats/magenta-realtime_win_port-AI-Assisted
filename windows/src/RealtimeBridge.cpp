@@ -34,6 +34,7 @@ void RealtimeBridge::prepare(double hostRate) {
     frameMs_ = 0;
     maxFrameMs_ = 0;
     rawPeak_ = 0;
+    inputPeak_ = 0;
     bufferedMs_ = 0;
     processed_ = 0;
     late_ = 0;
@@ -73,6 +74,7 @@ void RealtimeBridge::shutdown() {
         thread_.request_stop();
         thread_.join();
     }
+    inputPeak_ = 0;
     state_ = State::stopped;
 }
 void RealtimeBridge::setEnabled(bool enabled) noexcept {
@@ -90,6 +92,7 @@ void RealtimeBridge::allNotesOff() noexcept {
 void RealtimeBridge::setControls(Controls c) {
     setPrompt(std::move(c.prompt));
     setRealtimeControls(c.temperature, c.topK, c.midi);
+    setMrt3Controls(c.mrt3AudioCfg, c.mrt3Role, c.mrt3Gate, c.mrt3GateDb);
 }
 void RealtimeBridge::setPrompt(std::string prompt) {
     prompt.resize(std::min(prompt.size(), size_t{4096}));
@@ -101,9 +104,16 @@ void RealtimeBridge::setRealtimeControls(float temperature, int topK, bool midi)
     topK_.store(std::clamp(topK, 1, 1024));
     midi_.store(midi);
 }
+void RealtimeBridge::setMrt3Controls(float audioCfg, int role, bool gate, float gateDb) noexcept {
+    mrt3AudioCfg_.store(std::isfinite(audioCfg) ? std::clamp(audioCfg, 0.f, 2.f) : 1.2f);
+    mrt3Role_.store(std::clamp(role, -1, 6));
+    mrt3Gate_.store(gate);
+    mrt3GateDb_.store(std::isfinite(gateDb) ? std::clamp(gateDb, -90.f, -30.f) : -60.f);
+}
 Controls RealtimeBridge::controls() const {
     std::lock_guard lock(controlsMutex_);
-    return {prompt_, temperature_.load(), topK_.load(), midi_.load()};
+    return {prompt_, temperature_.load(), topK_.load(), midi_.load(),
+            mrt3AudioCfg_.load(), mrt3Role_.load(), mrt3Gate_.load(), mrt3GateDb_.load()};
 }
 void RealtimeBridge::setDetail(std::string s) {
     std::lock_guard lock(detailMutex_);
@@ -124,6 +134,16 @@ void RealtimeBridge::setPrebufferFrames(int frames) noexcept {
 
 void RealtimeBridge::processAudio(const float* inL, const float* inR,
                                  float* outL, float* outR, int samples) noexcept {
+    // Measure incoming audio before writing in-place output, even when disconnected.
+    float peak = 0.f;
+    for (int i = 0; i < samples; ++i) {
+        if (inL && std::isfinite(inL[i])) peak = std::max(peak, std::abs(inL[i]));
+        if (inR && std::isfinite(inR[i])) peak = std::max(peak, std::abs(inR[i]));
+    }
+    const float rate = hostRate_.load(std::memory_order_relaxed);
+    const float decay = rate > 0 ? std::exp(-samples / (0.35f * rate)) : 0.f;
+    inputPeak_.store(std::max(peak, inputPeak_.load(std::memory_order_relaxed) * decay),
+                     std::memory_order_relaxed);
     constexpr int chunkSize = 512;
     std::array<float, chunkSize * 2> in{}, out{};
     const float alpha = gainAlpha_;

@@ -22,6 +22,10 @@ public:
         topKParam = parameters.getRawParameterValue("topK");
         midiParam = parameters.getRawParameterValue("midi");
         gainParam = parameters.getRawParameterValue("gain");
+        audioCfgParam = parameters.getRawParameterValue("mrt3AudioCfg");
+        roleParam = parameters.getRawParameterValue("mrt3Role");
+        gateParam = parameters.getRawParameterValue("mrt3Gate");
+        gateDbParam = parameters.getRawParameterValue("mrt3GateDb");
     }
     ~Processor() override {
         stopTimer();
@@ -41,9 +45,23 @@ public:
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             juce::ParameterID{"gain", 1}, "Volume",
             juce::NormalisableRange<float>(0.f, 1.f, 0.01f), 0.7f));
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{"mrt3AudioCfg", 1}, "MRT3 Audio CFG",
+            juce::NormalisableRange<float>(0.f, 2.f, 0.1f), 1.2f));
+        layout.add(std::make_unique<juce::AudioParameterChoice>(
+            juce::ParameterID{"mrt3Role", 1}, "MRT3 Role", roleNames(), 0));
+        layout.add(std::make_unique<juce::AudioParameterBool>(
+            juce::ParameterID{"mrt3Gate", 1}, "MRT3 Input gate", true));
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{"mrt3GateDb", 1}, "MRT3 Gate threshold",
+            juce::NormalisableRange<float>(-90.f, -30.f, 1.f), -60.f));
         return layout;
     }
 
+    static juce::StringArray roleNames() {
+        return {"Any (unconditioned)", "Bass", "Drums", "Other", "Bass + drums",
+                "Bass + other", "Drums + other", "Bass + drums + other"};
+    }
     const juce::String getName() const override { return "Magenta RealTime Windows"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
@@ -106,6 +124,10 @@ public:
         tree.setProperty("topK", static_cast<int>(topKParam->load()), nullptr);
         tree.setProperty("midi", midiParam->load() >= 0.5f, nullptr);
         tree.setProperty("gain", gainParam->load(), nullptr);
+        tree.setProperty("mrt3AudioCfg", audioCfgParam->load(), nullptr);
+        tree.setProperty("mrt3Role", static_cast<int>(roleParam->load()), nullptr);
+        tree.setProperty("mrt3Gate", gateParam->load() >= 0.5f, nullptr);
+        tree.setProperty("mrt3GateDb", gateDbParam->load(), nullptr);
         tree.setProperty("prebufferFrames", bridge.prebufferFrames(), nullptr);
         juce::MemoryOutputStream stream(dest, false);
         tree.writeToStream(stream);
@@ -120,6 +142,10 @@ public:
         restoreParameter("topK", static_cast<float>(tree.getProperty("topK", 40)), 40.f);
         restoreParameter("midi", static_cast<bool>(tree.getProperty("midi", false)) ? 1.f : 0.f, 0.f);
         restoreParameter("gain", static_cast<float>(tree.getProperty("gain", 0.7)), 0.7f);
+        restoreParameter("mrt3AudioCfg", static_cast<float>(tree.getProperty("mrt3AudioCfg", 1.2)), 1.2f);
+        restoreParameter("mrt3Role", static_cast<float>(tree.getProperty("mrt3Role", 0)), 0.f);
+        restoreParameter("mrt3Gate", static_cast<bool>(tree.getProperty("mrt3Gate", true)) ? 1.f : 0.f, 1.f);
+        restoreParameter("mrt3GateDb", static_cast<float>(tree.getProperty("mrt3GateDb", -60.0)), -60.f);
         applyRealtimeParameters();
         bridge.setPrebufferFrames(static_cast<int>(tree.getProperty("prebufferFrames", 2)));
         triggerAsyncUpdate();
@@ -177,6 +203,8 @@ private:
         bridge.setRealtimeControls(temperatureParam->load(), static_cast<int>(topKParam->load()),
                                    midiParam->load() >= 0.5f);
         bridge.setGain(gainParam->load());
+        bridge.setMrt3Controls(audioCfgParam->load(), static_cast<int>(roleParam->load()) - 1,
+                               gateParam->load() >= 0.5f, gateDbParam->load());
     }
     void restoreParameter(const char* id, float value, float fallback) {
         if (auto* p = parameters.getParameter(id)) {
@@ -190,13 +218,17 @@ private:
     std::atomic<float>* topKParam = nullptr;
     std::atomic<float>* midiParam = nullptr;
     std::atomic<float>* gainParam = nullptr;
+    std::atomic<float>* audioCfgParam = nullptr;
+    std::atomic<float>* roleParam = nullptr;
+    std::atomic<float>* gateParam = nullptr;
+    std::atomic<float>* gateDbParam = nullptr;
 };
 
 class Editor final : public juce::AudioProcessorEditor, private juce::Timer {
 public:
     explicit Editor(Processor& p) : AudioProcessorEditor(p), processor(p) {
-        setSize(680, 552);
-        title.setText("Magenta RealTime · Windows", juce::dontSendNotification);
+        setSize(720, 692);
+        title.setText("Magenta RealTime - Windows", juce::dontSendNotification);
         title.setFont(juce::Font(juce::FontOptions(22.0f)));
         title.setColour(juce::Label::textColourId, juce::Colours::white);
         addAndMakeVisible(title);
@@ -204,11 +236,11 @@ public:
         addAndMakeVisible(workerLabel);
         workerSelect.addItem("External worker (manual)", WorkerProcess::external);
         workerSelect.addItem("Echo (audio test)", WorkerProcess::echo);
-        workerSelect.addItem("MRT2 Small — CUDA graph", WorkerProcess::mrt2Small);
-        workerSelect.addItem("MRT2 Base — CUDA graph", WorkerProcess::mrt2Base);
-        workerSelect.addItem("MRT3 BF16 — quality / slower", WorkerProcess::mrt3BF16);
-        workerSelect.addItem("MRT3 FP8 — reference decoder (experimental)", WorkerProcess::mrt3FP8);
-        workerSelect.addItem("MRT3 FP8 — native-batch (experimental)", WorkerProcess::mrt3NativeBatch);
+        workerSelect.addItem("MRT2 Small - CUDA graph", WorkerProcess::mrt2Small);
+        workerSelect.addItem("MRT2 Base - CUDA graph", WorkerProcess::mrt2Base);
+        workerSelect.addItem("MRT3 BF16 - quality / slower", WorkerProcess::mrt3BF16);
+        workerSelect.addItem("MRT3 FP8 - reference codec (exp.)", WorkerProcess::mrt3FP8);
+        workerSelect.addItem("MRT3 FP8 - native-batch codec (exp.)", WorkerProcess::mrt3NativeBatch);
         workerSelect.setSelectedId(processor.workerSelection(), juce::dontSendNotification);
         workerSelect.onChange = [this] {
             processor.selectWorker(static_cast<WorkerProcess::Profile>(workerSelect.getSelectedId()));
@@ -238,6 +270,15 @@ public:
         setupSlider(temperature, temperatureLabel, "Temperature", 0.0, 3.0, 0.05);
         setupSlider(topK, topKLabel, "Top K", 1.0, 1024.0, 1.0);
         setupSlider(gain, gainLabel, "Volume", 0.0, 1.0, 0.01);
+        setupSlider(audioCfg, audioCfgLabel, "MRT3 audio CFG", 0.0, 2.0, 0.1);
+        setupSlider(gateDb, gateDbLabel, "Gate threshold (dB)", -90.0, -30.0, 1.0);
+        roleLabel.setText("MRT3 role", juce::dontSendNotification);
+        role.addItemList(Processor::roleNames(), 1);
+        addAndMakeVisible(roleLabel);
+        addAndMakeVisible(role);
+        gate.setButtonText("MRT3 input gate (mute generation during silence)");
+        addAndMakeVisible(gate);
+        addAndMakeVisible(inputLevel);
         prebufferLabel.setText("Output buffer", juce::dontSendNotification);
         prebuffer.addItem("1 frame (40 ms)", 1);
         prebuffer.addItem("2 frames (80 ms)", 2);
@@ -264,6 +305,10 @@ public:
         topKAttachment = std::make_unique<APVTS::SliderAttachment>(p.parameters, "topK", topK);
         gainAttachment = std::make_unique<APVTS::SliderAttachment>(p.parameters, "gain", gain);
         midiAttachment = std::make_unique<APVTS::ButtonAttachment>(p.parameters, "midi", midi);
+        audioCfgAttachment = std::make_unique<APVTS::SliderAttachment>(p.parameters, "mrt3AudioCfg", audioCfg);
+        gateDbAttachment = std::make_unique<APVTS::SliderAttachment>(p.parameters, "mrt3GateDb", gateDb);
+        roleAttachment = std::make_unique<APVTS::ComboBoxAttachment>(p.parameters, "mrt3Role", role);
+        gateAttachment = std::make_unique<APVTS::ButtonAttachment>(p.parameters, "mrt3Gate", gate);
         prompt.onTextChange = [this] { promptDirty = true; applyPromptButton.setEnabled(true); };
         const auto commitPrompt = [this] {
             processor.bridge.setPrompt(prompt.getText().toStdString());
@@ -305,6 +350,11 @@ public:
         row(r, gainLabel, gain);
         row(r, prebufferLabel, prebuffer);
         midi.setBounds(r.removeFromTop(30));
+        row(r, audioCfgLabel, audioCfg);
+        row(r, roleLabel, role);
+        gate.setBounds(r.removeFromTop(30));
+        row(r, gateDbLabel, gateDb);
+        inputLevel.setBounds(r.removeFromTop(26));
         connect.setBounds(r.removeFromTop(32).removeFromLeft(130));
         status.setBounds(r.removeFromTop(28));
         metrics.setBounds(r.removeFromTop(24));
@@ -324,7 +374,7 @@ private:
     }
     static void row(juce::Rectangle<int>& r, juce::Component& label, juce::Component& control) {
         auto line = r.removeFromTop(30);
-        label.setBounds(line.removeFromLeft(124));
+        label.setBounds(line.removeFromLeft(154));
         control.setBounds(line);
     }
     void timerCallback() override {
@@ -359,6 +409,11 @@ private:
         loadMetrics.setText("Max frame: " + juce::String(b.maxFrameMs(), 1) + " ms  |  Late frames: "
             + juce::String(static_cast<juce::int64>(b.lateFrames())) + " / "
             + juce::String(static_cast<juce::int64>(b.processedFrames())), juce::dontSendNotification);
+        const float peak = b.inputPeak();
+        inputLevel.setText(peak > 0.00001f
+            ? "Input peak: " + juce::String(20.f * std::log10(peak), 1) + " dBFS"
+            : juce::String("Input peak: silence - check device, routing and input mute"),
+            juce::dontSendNotification);
         const float rate = b.hostSampleRate();
         latencyMetrics.setText("Host: " + juce::String(rate / 1000.f, 1) + " kHz  |  Nominal latency: "
             + juce::String(rate > 0 ? b.nominalLatencySamples() * 1000.f / rate : 0.f, 1)
@@ -368,15 +423,18 @@ private:
     }
     Processor& processor;
     juce::Label title, workerLabel, workerStatus, promptLabel, temperatureLabel, topKLabel, gainLabel, prebufferLabel, status, metrics, audioMetrics, loadMetrics, latencyMetrics;
-    juce::ComboBox prebuffer, workerSelect;
+    juce::Label audioCfgLabel, roleLabel, gateDbLabel, inputLevel;
+    juce::ComboBox prebuffer, workerSelect, role;
     juce::TextEditor prompt;
-    juce::Slider temperature, topK, gain;
-    juce::ToggleButton midi;
+    juce::Slider temperature, topK, gain, audioCfg, gateDb;
+    juce::ToggleButton midi, gate;
     juce::TextButton connect, applyPromptButton, workerButton, copyLogPath;
     bool promptDirty = false;
     // Attachments are destroyed before their controls.
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> temperatureAttachment, topKAttachment, gainAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> midiAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> audioCfgAttachment, gateDbAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> roleAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> midiAttachment, gateAttachment;
 };
 
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor(*this); }

@@ -19,6 +19,10 @@ struct Controls {
     float temperature = 1.0f;
     int topK = 40;
     bool midi = false;
+    float mrt3AudioCfg = 1.2f;
+    int mrt3Role = -1; // -1 = unconditioned, otherwise upstream ROLE_NAMES index
+    bool mrt3Gate = true;
+    float mrt3GateDb = -60.f;
 };
 
 struct FrameRequest {

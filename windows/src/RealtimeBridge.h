@@ -30,6 +30,7 @@ public:
     void setPrompt(std::string prompt);
     // Audio-thread-safe parameter updates, no string copying or mutex.
     void setRealtimeControls(float temperature, int topK, bool midi) noexcept;
+    void setMrt3Controls(float audioCfg, int role, bool gate, float gateDb) noexcept;
     Controls controls() const;
     std::string statusDetail() const;
     void setGain(float gain) noexcept;
@@ -52,6 +53,7 @@ public:
     uint64_t processedFrames() const noexcept { return processed_.load(); }
     uint64_t lateFrames() const noexcept { return late_.load(); }
     uint64_t clippedSamples() const noexcept { return clipped_.load(); }
+    float inputPeak() const noexcept { return inputPeak_.load(); }
     float rawPeak() const noexcept { return rawPeak_.load(); }
     float bufferedMs() const noexcept { return bufferedMs_.load(); }
     int nominalLatencySamples() const noexcept {
@@ -80,6 +82,7 @@ private:
     std::atomic<uint64_t> underruns_{0}, dropped_{0};
     std::atomic<uint64_t> processed_{0}, late_{0}, clipped_{0}, startupLate_{0};
     std::atomic<float> frameMs_{0}, maxFrameMs_{0}, rawPeak_{0}, bufferedMs_{0};
+    std::atomic<float> inputPeak_{0};
     std::atomic<float> gain_{0.7f};
     std::atomic<int> prebufferFrames_{2};
     mutable std::mutex controlsMutex_, detailMutex_;
@@ -87,6 +90,9 @@ private:
     std::atomic<float> temperature_{1.f};
     std::atomic<int> topK_{40};
     std::atomic<bool> midi_{false};
+    std::atomic<float> mrt3AudioCfg_{1.2f}, mrt3GateDb_{-60.f};
+    std::atomic<int> mrt3Role_{-1};
+    std::atomic<bool> mrt3Gate_{true};
     std::string detail_;
     // Audio callback-only state.
     float smoothedGain_ = 0.0f;

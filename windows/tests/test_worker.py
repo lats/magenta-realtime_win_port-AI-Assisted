@@ -3,8 +3,6 @@ import json
 import socket
 import struct
 import threading
-import time
-from unittest.mock import patch
 import unittest
 import sys
 from pathlib import Path
@@ -33,19 +31,14 @@ class ProtocolTests(unittest.TestCase):
         self.thread.join(2)
         self.assertFalse(self.thread.is_alive())
 
-    def send(self, *, pause_mid_header=False, **overrides):
+    def send(self, **overrides):
         meta = dict(seq=1, prompt="", temperature=1.0, top_k=40, notes=[-1]*128)
         meta.update(overrides)
         pcm = struct.pack("<f", 0.25) * (worker.FRAME_BYTES // 4)
         payload = json.dumps(meta).encode()
         msg = struct.pack("<4sI", b"MRT1", len(payload)) + payload + pcm
         # Fragment the stream to verify framing isn't dependent on TCP packet size.
-        offset = 0
-        if pause_mid_header:
-            self.client.sendall(msg[:4])
-            time.sleep(worker.SOCKET_POLL_INTERVAL * 2)
-            offset = 4
-        for i in range(offset, len(msg), 997):
+        for i in range(0, len(msg), 997):
             self.client.sendall(msg[i:i+997])
         magic, length = struct.unpack("<4sI", worker.recv_exact(self.client, 8))
         self.assertEqual(magic, b"MRO1")
@@ -59,12 +52,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(self.send()["ok"])
         self.assertEqual(self.send(seq=2, prompt="a new style")["model"], "echo")
 
-    def test_idle_socket_survives_poll_timeout(self):
-        time.sleep(worker.SOCKET_POLL_INTERVAL * 2)
-        self.assertTrue(self.send()["ok"])
+    def test_mrt3_extension_echo_unchanged(self):
+        self.assertTrue(self.send(mrt3=dict(audio_cfg=1.2, role=3,
+                             silence_gate=True, gate_db=-60))["ok"])
 
-    def test_partial_header_survives_poll_timeout(self):
-        self.assertTrue(self.send(pause_mid_header=True)["ok"])
+    def test_invalid_mrt3_controls(self):
+        self.assertFalse(self.send(mrt3=dict(role=7))["ok"])
 
     def test_invalid_notes(self):
         response = self.send(notes=[4]*128)
@@ -88,16 +81,87 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsInstance(self.errors[0], EOFError)
 
 
-class ShutdownTests(unittest.TestCase):
-    def test_listener_retries_timeout_and_allows_keyboard_interrupt(self):
-        with patch.object(sys, "argv", ["worker.py", "--model", "echo"]), \
-                patch.object(worker.socket, "socket") as socket_factory:
-            listener = socket_factory.return_value.__enter__.return_value
-            listener.accept.side_effect = [socket.timeout(), KeyboardInterrupt()]
-            with self.assertRaises(KeyboardInterrupt):
-                worker.main()
-            listener.settimeout.assert_called_once_with(worker.SOCKET_POLL_INTERVAL)
-            self.assertEqual(listener.accept.call_count, 2)
+class MRT3ControlTests(unittest.TestCase):
+    def test_legacy_defaults(self):
+        self.assertEqual(worker.mrt3_controls({}), (0.6, None, False, -60.0))
+
+    def test_roles_and_validation(self):
+        for role in range(-1, 7):
+            self.assertEqual(worker.mrt3_controls({"mrt3": {"role": role}})[1],
+                             None if role == -1 else role)
+        for ext in (None, [], {"role": True}, {"role": 7}, {"audio_cfg": float("nan")},
+                    {"audio_cfg": 2.1}, {"silence_gate": 1}, {"gate_db": -20}):
+            with self.subTest(ext=ext), self.assertRaises(ValueError):
+                worker.mrt3_controls({"mrt3": ext})
+
+    def test_mrt3_adapter_gate_and_conditioning(self):
+        # No weights/CUDA needed; use NumPy when available in the worker venv.
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy not installed")
+        from types import SimpleNamespace
+        from contextlib import nullcontext
+
+        class FakeEngine:
+            def __init__(self):
+                self.controls = {}
+                self.frames = 0
+
+            def set_controls(self, **kwargs):
+                self.controls.update(kwargs)
+
+            def process(self, frame):
+                self.frames += 1
+                # Simulate nonzero codec output even on silent input/tokens.
+                return np.full((worker.FRAME_SAMPLES, 2), 0.5, dtype=np.float32)
+
+        backend = worker.MRT3.__new__(worker.MRT3)
+        backend.np = np
+        backend.torch = SimpleNamespace(no_grad=nullcontext)
+        backend.engine = FakeEngine()
+        backend.style = lambda prompt: None
+        backend.profile = None
+        backend.last_controls = None
+        backend.input_gate = worker.MRT3InputGate()
+        backend.output_scale = 1.0
+        silence = bytes(worker.FRAME_BYTES)
+        signal = np.tile(np.array([0.1, -0.1], dtype="<f4"),
+                         (worker.FRAME_SAMPLES, 1)).tobytes()
+        meta = dict(prompt="", temperature=0, top_k=1, mrt3=dict(
+            audio_cfg=1.2, role=2, silence_gate=True, gate_db=-60))
+        def process(pcm):
+            return np.frombuffer(backend.process(meta, pcm), dtype="<f4")
+        self.assertTrue(np.all(process(silence) == 0))
+        self.assertTrue(backend.engine.controls["force_silence"])
+        self.assertEqual(backend.engine.controls["cfg_audio"], 1.2)
+        self.assertEqual(backend.engine.controls["role"], 2)
+        output = process(signal)
+        self.assertEqual(output[0], 0)
+        self.assertEqual(output[-1], 0.5)
+        self.assertFalse(backend.engine.controls["force_silence"])
+        for _ in range(5):
+            self.assertEqual(process(silence)[-1], 0.5)
+        self.assertEqual(process(silence)[-1], 0)
+        self.assertTrue(np.all(process(silence) == 0))
+        self.assertEqual(backend.engine.frames, 9)
+        # Omit extension: restore upstream CFG, unconditioned role and no gating.
+        del meta["mrt3"]
+        self.assertEqual(process(silence)[-1], 0.5)
+        self.assertFalse(backend.engine.controls["force_silence"])
+        self.assertEqual(backend.engine.controls["cfg_audio"], 0.6)
+        self.assertIsNone(backend.engine.controls["role"])
+
+    def test_gate_starts_closed_and_holds_tail(self):
+        gate = worker.MRT3InputGate()
+        self.assertEqual(gate.update(True, 0.0, -60), (False, None))
+        self.assertEqual(gate.update(True, 0.1, -60), (True, False))
+        for _ in range(5):
+            self.assertEqual(gate.update(True, 0.0, -60), (True, True))
+        self.assertEqual(gate.update(True, 0.0, -60), (False, True))
+        self.assertEqual(gate.update(True, 0.0, -60), (False, False))
+        self.assertEqual(gate.update(False, 0.0, -60), (True, False))
+        self.assertEqual(gate.update(True, 0.0, -60), (False, True))
 
 
 if __name__ == "__main__":

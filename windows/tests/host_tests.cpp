@@ -62,7 +62,7 @@ int main() {
     juce::ScopedJuceInitialiser_GUI init;
     std::unique_ptr<juce::AudioProcessor> processor(createPluginFilter());
     CHECK(processor != nullptr);
-    CHECK(processor->getParameters().size() == 4);
+    CHECK(processor->getParameters().size() == 8);
     processor->setRateAndBufferSizeDetails(48000, 512);
     processor->prepareToPlay(48000, 512);
     CHECK(processor->getLatencySamples() == 5760);
@@ -75,7 +75,17 @@ int main() {
     auto* temperature = parameter(*processor, "temperature");
     auto* topK = parameter(*processor, "topK");
     auto* midi = parameter(*processor, "midi");
-    CHECK(gain && temperature && topK && midi);
+    auto* cfg = parameter(*processor, "mrt3AudioCfg");
+    auto* role = parameter(*processor, "mrt3Role");
+    auto* gate = parameter(*processor, "mrt3Gate");
+    auto* gateDb = parameter(*processor, "mrt3GateDb");
+    CHECK(gain && temperature && topK && midi && cfg && role && gate && gateDb);
+    CHECK(std::abs(cfg->convertFrom0to1(cfg->getValue()) - 1.2f) < 0.001f);
+    CHECK(gate->getValue() == 1.f);
+    cfg->setValueNotifyingHost(cfg->convertTo0to1(1.7f));
+    role->setValueNotifyingHost(role->convertTo0to1(3.f));
+    gate->setValueNotifyingHost(0.f);
+    gateDb->setValueNotifyingHost(gateDb->convertTo0to1(-50.f));
     gain->setValueNotifyingHost(gain->convertTo0to1(0.25f));
     temperature->setValueNotifyingHost(temperature->convertTo0to1(1.5f));
     topK->setValueNotifyingHost(topK->convertTo0to1(17.f));
@@ -87,11 +97,27 @@ int main() {
     temperature->setValueNotifyingHost(0.f);
     topK->setValueNotifyingHost(1.f);
     midi->setValueNotifyingHost(0.f);
+    cfg->setValueNotifyingHost(0.f);
+    role->setValueNotifyingHost(0.f);
+    gate->setValueNotifyingHost(1.f);
+    gateDb->setValueNotifyingHost(0.f);
     processor->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
     CHECK(std::abs(gain->convertFrom0to1(gain->getValue()) - 0.25f) < 0.001f);
     CHECK(std::abs(temperature->convertFrom0to1(temperature->getValue()) - 1.5f) < 0.001f);
     CHECK(std::abs(topK->convertFrom0to1(topK->getValue()) - 17.f) < 0.001f);
     CHECK(midi->getValue() == 1.f);
+    CHECK(std::abs(cfg->convertFrom0to1(cfg->getValue()) - 1.7f) < 0.001f);
+    CHECK(std::abs(role->convertFrom0to1(role->getValue()) - 3.f) < 0.001f);
+    CHECK(gate->getValue() == 0.f);
+    CHECK(std::abs(gateDb->convertFrom0to1(gateDb->getValue()) + 50.f) < 0.001f);
+    // Legacy states are still loadable; missing MRT3 fields get safe defaults.
+    juce::ValueTree legacy("MRTWindowsState");
+    juce::MemoryBlock oldState;
+    juce::MemoryOutputStream stream(oldState, false);
+    legacy.writeToStream(stream);
+    processor->setStateInformation(oldState.getData(), static_cast<int>(oldState.getSize()));
+    CHECK(std::abs(cfg->convertFrom0to1(cfg->getValue()) - 1.2f) < 0.001f);
+    CHECK(gate->getValue() == 1.f);
 
     juce::AudioBuffer<float> audio(2, 257);
     juce::MidiBuffer events;

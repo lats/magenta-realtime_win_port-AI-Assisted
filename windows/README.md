@@ -938,7 +938,8 @@ which resets on a new connection. Disconnect can cancel a pending socket
 transfer, even if the user immediately reconnects. A server still
 computing a frame may take time before it can accept the new session.
 
-Temperature, Top K, MRT2 MIDI conditioning and Volume now have stable
+Temperature, Top K, MRT2 MIDI conditioning, Volume, MRT3 Audio CFG, role,
+input gate and gate threshold have stable
 JUCE VST3 parameter IDs, editor attachments, and audio-block atomic
 snapshots. Existing saved state remains readable. Prompt changes are
 committed by Apply or Enter rather than embedding every keystroke;
@@ -952,6 +953,47 @@ Offline/faster-than-real-time render is explicitly unsupported: the
 processor disconnects and outputs silence if the DAW marks processing
 non-real-time. Capture/record in real time instead. Live VST3 host
 automation and PDC must be tested in the actual DAW.
+
+## MRT3 input conditioning and silence
+
+The FP8 reference-codec profile is **not** an input passthrough or
+full-precision reference model. MRT3 encodes incoming PCM and uses the
+Depthformer to generate new audio tokens conditioned on that input.
+The reference codec decodes these generated tokens using the unmodified
+streaming decoder. FP8 still approximates model weights/activations.
+Even greedy generation can sound different from the input.
+
+- First confirm the **Input peak** indicator responds to your source,
+  even before connecting. JUCE standalone may initially mute input to
+  prevent feedback. Select the correct audio input and, with headphones
+  or isolated monitoring, unmute the input using JUCE's warning/setting.
+  Verify routing with Echo before starting MRT3. In a DAW, route input
+  to the effect and enable monitoring as appropriate.
+- **MRT3 audio CFG** controls the learned audio-conditioning token
+  (0.0 to 2.0 in 0.1 steps); host default 1.2 is an experimental
+  input-following starting point, not an audio similarity guarantee.
+  Try decreasing Temperature to 0 for greedy sampling. Clear the style
+  prompt and Apply to isolate audio conditioning.
+- **MRT3 role** optionally conditions generation toward bass, drums,
+  other instruments or combinations; Any leaves role unconditioned.
+- **MRT3 input gate** defaults on in the host, with a -60 dBFS
+  threshold. It measures post-SRC, stereo 40 ms RMS, not the UI's
+  peak meter. After 200 ms below threshold it requests silence tokens
+  and mutes the returned audio (5 ms transition ramp). The model and
+  codec state still advance. Disable the gate for autonomous generation
+  or adjust its threshold for quiet input. Gate defaults and audio CFG
+  apply to older saved host states too.
+- The optional MRT1 metadata object is
+  `"mrt3":{"audio_cfg":1.2,"role":-1,"silence_gate":true,"gate_db":-60}`.
+  Role -1 is unconditioned; 0..6 follow the pinned fork ROLE_NAMES order.
+  Older manual clients and smoke tests that omit this object keep
+  upstream audio CFG 0.6 and no gate; Echo and MRT2 never use the gate.
+  Rebuild the host and update the worker together. An older external
+  worker ignores the extension, including the input gate.
+
+The input peak meter is a decaying pre-output peak indication, not
+a gate-state display. Live input conditioning/mute transitions require
+listening and timing tests on the GPU and actual audio devices.
 
 ## Sustained MRT3 decoder comparison
 
@@ -1078,8 +1120,8 @@ loading, real-time Base and end-to-end audio latency remain to be validated.
    hosts. Replace unauthenticated loopback transport with authenticated
    per-session transport, add automatic recovery and a proper
    multi-instance/GPU sharing policy.
-5. Extend parameter automation and add full conditioning (drums, style audio, CFG, roles,
-   mirror/other MRT3 controls), MIDI timing, a dedicated instrument target if
+5. Extend parameter automation and add remaining conditioning (style audio,
+   style/role CFG, mirror/other MRT3 controls), MIDI timing, a dedicated instrument target if
    needed, model/resource management and installers. Existing upstream examples
    and UI are not yet feature-equivalent.
 6. Run long GPU stress tests, DAW compatibility checks and licensing review

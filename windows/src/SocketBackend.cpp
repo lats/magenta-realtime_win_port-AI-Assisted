@@ -55,6 +55,14 @@ void SocketBackend::process(const FrameRequest& req, AudioFrame& result, Session
                                                           static_cast<int>(req.controls.prompt.size())));
     metadata->setProperty("temperature", req.controls.temperature);
     metadata->setProperty("top_k", req.controls.topK);
+    // Optional extension; older workers ignore this object.
+    auto mrt3 = juce::var(new juce::DynamicObject());
+    auto* a2a = mrt3.getDynamicObject();
+    a2a->setProperty("audio_cfg", req.controls.mrt3AudioCfg);
+    a2a->setProperty("role", req.controls.mrt3Role);
+    a2a->setProperty("silence_gate", req.controls.mrt3Gate);
+    a2a->setProperty("gate_db", req.controls.mrt3GateDb);
+    metadata->setProperty("mrt3", mrt3);
     juce::Array<juce::var> notes;
     for (int note : req.notes) notes.add(note);
     metadata->setProperty("notes", juce::var(notes));

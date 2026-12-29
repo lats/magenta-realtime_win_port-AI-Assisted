@@ -41,6 +41,49 @@ def recv_exact(sock, size, allow_eof=False, *, idle_timeout=None):
     return bytes(buf)
 
 
+def mrt3_controls(meta):
+    """Optional MRT1 extension. Old clients retain the original defaults."""
+    ext = meta.get("mrt3", {})
+    if not isinstance(ext, dict):
+        raise ValueError("Invalid mrt3 controls")
+    cfg = ext.get("audio_cfg", 0.6)
+    role = ext.get("role", -1)
+    gate = ext.get("silence_gate", False)
+    gate_db = ext.get("gate_db", -60.0)
+    if type(cfg) not in (float, int) or not math.isfinite(cfg) or not 0 <= cfg <= 2:
+        raise ValueError("Invalid mrt3 audio_cfg")
+    if type(role) is not int or not -1 <= role <= 6:
+        raise ValueError("Invalid mrt3 role")
+    if type(gate) is not bool:
+        raise ValueError("Invalid mrt3 silence_gate")
+    if type(gate_db) not in (float, int) or not math.isfinite(gate_db) or not -90 <= gate_db <= -30:
+        raise ValueError("Invalid mrt3 gate_db")
+    return float(cfg), None if role == -1 else role, gate, float(gate_db)
+
+
+class MRT3InputGate:
+    """40 ms input RMS gate with 200 ms hold and session-local state."""
+    def __init__(self):
+        self.remaining = 0
+        self.was_open = None
+
+    def update(self, enabled, rms, threshold_db):
+        if not enabled:
+            self.remaining = 0
+            opened = True
+        elif rms >= 10.0 ** (threshold_db / 20.0):
+            self.remaining = 5
+            opened = True
+        elif self.remaining > 0:
+            self.remaining -= 1
+            opened = True
+        else:
+            opened = False
+        previous = self.was_open
+        self.was_open = opened
+        return opened, previous
+
+
 def validate(meta):
     if not isinstance(meta, dict):
         raise ValueError("Expected metadata object")
@@ -61,6 +104,7 @@ def validate(meta):
         type(n) is not int or n not in (-1, 0, 1, 2) for n in notes
     ):
         raise ValueError("Invalid MIDI notes")
+    mrt3_controls(meta)
 
 
 def read_request(sock):
@@ -484,6 +528,7 @@ class MRT3(TorchAdapter):
         self.engine.reset()
         self.engine.set_controls(seed=self.args.seed)
         self.last_controls = None
+        self.input_gate = MRT3InputGate()
         if self.encoder_graph:
             self.encoder_graph.reset()
         if self.decoder_graph:
@@ -501,19 +546,42 @@ class MRT3(TorchAdapter):
             frame = self.np.frombuffer(pcm, dtype="<f4").reshape(FRAME_SAMPLES, 2).copy()
             return self.np.clip(self.np.nan_to_num(frame, nan=0, posinf=0, neginf=0), -1, 1)
 
+        frame = self.stage("input_pcm", input_pcm)
+        cfg, role, gate, gate_db = mrt3_controls(meta)
+        # Both channels contribute independently: anti-phase stereo is not silence.
+        rms = float(self.np.sqrt(self.np.mean(frame * frame))) if gate else 0.0
+        opened, previous = self.input_gate.update(gate, rms, gate_db)
+
         def controls():
-            settings = (meta["prompt"], meta["temperature"], meta["top_k"])
+            settings = (meta["prompt"], meta["temperature"], meta["top_k"], cfg, role, not opened)
             if settings != self.last_controls:
-                self.engine.set_controls(style=self.style(settings[0]), temperature=settings[1], top_k=settings[2])
+                self.engine.set_controls(style=self.style(settings[0]), temperature=settings[1],
+                                         top_k=settings[2], cfg_audio=cfg, role=role,
+                                         force_silence=not opened)
                 self.last_controls = settings
 
-        frame = self.stage("input_pcm", input_pcm)
         with self.torch.no_grad():
             self.stage("controls", controls)
-            # MRT3 is audio-to-audio. MIDI conditioning is MRT2-only.
+            # Always advance the encoder, token history and decoder, even when gated.
             audio = self.stage("engine_total", lambda: self.engine.process(frame))
-        result = self.stage("output_pcm", lambda: self.encode(
-            audio if self.output_scale == 1.0 else audio * self.output_scale))
+
+        def output_pcm():
+            if audio.shape == (FRAME_SAMPLES, 2):
+                # Forced-silence tokens can still decode residual audio. Mute the
+                # returned frame as well. Ramp only at transitions (5 ms).
+                if not opened:
+                    if previous:
+                        faded = self.np.zeros_like(audio)
+                        faded[:240] = audio[:240] * self.np.linspace(1, 0, 240, dtype=self.np.float32)[:, None]
+                        return self.encode(faded * self.output_scale)
+                    return self.encode(self.np.zeros_like(audio))
+                if previous is False:
+                    audio_out = audio.copy()
+                    audio_out[:240] *= self.np.linspace(0, 1, 240, dtype=self.np.float32)[:, None]
+                    return self.encode(audio_out * self.output_scale)
+            return self.encode(audio if self.output_scale == 1.0 else audio * self.output_scale)
+
+        result = self.stage("output_pcm", output_pcm)
         if self.profile:
             self.profile.finish_frame()
         return result

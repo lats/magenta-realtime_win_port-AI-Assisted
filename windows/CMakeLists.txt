@@ -76,6 +76,10 @@ if(MRT_BUILD_HOST)
     target_sources(MRTWindows PRIVATE src/Plugin.cpp src/SocketBackend.cpp src/WorkerProcess.cpp)
     # Replace JUCE's default AppData settings location with an explicit D: path.
     target_sources(MRTWindows_Standalone PRIVATE src/StandaloneApp.cpp)
+    if(MSVC)
+        target_compile_options(MRTWindows PRIVATE /utf-8)
+        target_compile_options(MRTWindows_Standalone PRIVATE /utf-8)
+    endif()
     target_compile_definitions(MRTWindows_Standalone PRIVATE JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP=1)
     target_compile_definitions(MRTWindows PRIVATE
         JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)

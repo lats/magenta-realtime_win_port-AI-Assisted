@@ -316,7 +316,7 @@ void WorkerProcess::poll() {
         impl_->listeningPort = port;
         impl_->current = State::ready;
         impl_->detail = "Ready: " + info.getProperty("actual_model", impl_->expectedModel).toString()
-            + " — click Connect";
+            + " - click Connect";
     } catch (const std::exception& e) {
         impl_->fail(juce::String(e.what()));
     }

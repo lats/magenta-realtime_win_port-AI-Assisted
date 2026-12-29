@@ -173,7 +173,26 @@ void testHostRate(int rate) {
     bridge->shutdown();
 }
 
+void testInputMeterAndControls() {
+    auto bridge = std::make_unique<RealtimeBridge>(std::make_unique<TestBackend>());
+    bridge->prepare(48000);
+    std::array<float, 32> l{}, r{};
+    l[7] = -0.5f;
+    r[2] = std::numeric_limits<float>::quiet_NaN();
+    bridge->processAudio(l.data(), r.data(), l.data(), r.data(), 32);
+    CHECK(bridge->inputPeak() == 0.5f);
+    CHECK(l[7] == 0.f); // disconnected: meter shows input, output is silent
+    bridge->processAudio(nullptr, nullptr, l.data(), r.data(), 32);
+    CHECK(bridge->inputPeak() < 0.5f && bridge->inputPeak() > 0.f);
+    bridge->setMrt3Controls(1.7f, 3, false, -50.f);
+    const auto c = bridge->controls();
+    CHECK(c.mrt3AudioCfg == 1.7f && c.mrt3Role == 3 && !c.mrt3Gate && c.mrt3GateDb == -50.f);
+    bridge->shutdown();
+    CHECK(bridge->inputPeak() == 0.f);
+}
+
 int main() {
+    testInputMeterAndControls();
     using namespace magentart::core;
     for (unsigned rate : {16000u, 22050u, 44100u, 48000u, 88200u, 96000u, 176400u, 192000u})
         testRateConverter(rate);
