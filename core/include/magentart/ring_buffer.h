@@ -59,7 +59,10 @@ public:
 
     /// Samples the producer may write right now without blocking.
     size_t free_space() const {
-        size_t avail = available();
+        // Producer owns write_pos_; acquire the consumer's cursor before
+        // overwriting any slots it has released.
+        size_t avail = write_pos_.load(std::memory_order_relaxed) -
+                       read_pos_.load(std::memory_order_acquire);
         size_t cap = get_virtual_capacity();
         return (cap > avail) ? (cap - avail) : 0;
     }

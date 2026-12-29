@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+param([string]$BuildDir = '', [string]$JucePath = '')
+$ErrorActionPreference = 'Stop'
+$Root = Split-Path -Parent $PSScriptRoot
+if (-not $BuildDir) { $BuildDir = Join-Path $Root 'build' }
+$ArgsList = @('-S', $Root, '-B', $BuildDir, '-G', 'Visual Studio 17 2022', '-A', 'x64')
+if ($JucePath) { $ArgsList += "-DMRT_JUCE_PATH=$JucePath" }
+cmake @ArgsList
+if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed' }
+cmake --build $BuildDir --config Release --parallel
+if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+ctest --test-dir $BuildDir -C Release --output-on-failure
+if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }

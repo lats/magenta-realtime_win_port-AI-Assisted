@@ -1,0 +1,185 @@
+# Windows port — development milestone 1
+
+Native Windows x64 JUCE standalone and VST3 host, with the Magenta RealTime
+PyTorch implementation in a separate local Python process. This is not a
+finished port or a drop-in replacement for the upstream applications yet.
+The root CMake build and macOS application targets are unchanged.
+
+## Architecture
+
+```text
+DAW / Windows audio device and MIDI
+    -> JUCE AudioProcessor (real-time callback)
+    -> upstream SPSC ring buffer, MIDI onset tracker
+    -> C++ inference thread
+    -> local binary TCP frames (127.0.0.1:48329)
+    -> Python worker -> PyTorch / CUDA, SpectroStream, MusicCoCa
+    -> C++ output ring -> JUCE callback -> stereo output
+```
+
+The callback performs no network operations, Python calls, allocations, or
+mutex acquisitions. The bridge sends 1920 stereo samples (40 ms at 48 kHz)
+per request. Upstream MIDI onset latching is retained. A small shared ring
+buffer fix acquires the consumer cursor before the producer reuses storage.
+
+The worker loads one model per process. MRT2 uses the fork's stateful
+`MagentaRT2.generate(..., frames=1, state=...)`, including changing prompts
+and note conditioning; its first three frames may be silent as the codec
+warms up. MRT3 uses `A2AEngine.process` with a 40 ms audio input frame and
+persistent engine state. Both use bfloat16 CUDA; MRT3 tries CUDA graph
+capture and falls back to eager execution if possible. A fatal CUDA error can
+still require restarting the worker. MRT2 currently uses eager inference
+(no Triton, AOTI or torch.compile). Changing text embeds the prompt on CPU
+and can interrupt real-time delivery.
+
+Pinned JUCE: 8.0.10 (`3af3ce009f6a02f6fa651008fffb5b41743a9fab`).
+Pinned [PyTorch fork](https://github.com/multimodalart/magenta-realtime-torch/tree/a67c9901523efaeb0b7fae3943547e0e809c0341).
+No Python/LibTorch/CUDA headers are required to build the host.
+
+## 1. Prerequisites
+
+- Windows 10/11 x64, current NVIDIA driver for CUDA 12.8 wheels, RTX 40-series.
+- Visual Studio 2022 Build Tools or IDE with **Desktop development with C++**,
+  MSVC v143 and a Windows SDK. CMake 3.27 or newer, Git, Python 3.12 x64.
+- Sufficient disk space for model weights, PyTorch and build products.
+  32 GB system RAM is the intended development target; available VRAM and
+  GPU performance depend on the specific RTX card and other applications.
+  Real-time performance and minimum VRAM have not been measured on Windows.
+
+Run from repository root in PowerShell:
+
+```powershell
+.\windows\scripts\build.ps1
+```
+
+If execution policy prevents running a local script, review it first and
+use a process-scoped execution policy (not a permanent system change).
+The CMake configuration downloads the pinned JUCE source; alternatively
+pass `-JucePath C:\path\to\JUCE` for an existing matching checkout.
+
+Expected output folders:
+
+```text
+windows/build/MRTWindows_artefacts/Release/Standalone/
+windows/build/MRTWindows_artefacts/Release/VST3/
+```
+
+Open the executable in Standalone or copy the entire generated `.vst3`
+bundle into your DAW's VST3 scan location (typically
+`C:\Program Files\Common Files\VST3`, which may require administrator
+permission). JUCE's licensing terms apply to distribution of these binaries;
+review them alongside the upstream Apache/model terms before distributing.
+
+## 2. Verify host and transport first
+
+The echo mode needs only Python 3.12 — no GPU packages or models. In a
+separate PowerShell window:
+
+```powershell
+py -3.12 .\windows\worker.py --model echo
+```
+
+Set the audio device or DAW project to **48 kHz**, start the standalone
+or add the VST3 as a stereo effect accepting MIDI, then open the editor
+and click Connect. Feed a quiet test input signal to confirm stereo audio
+returns; avoid microphone-to-speaker feedback (use headphones or a DAW
+test signal). The returned signal is buffered and volume-scaled, not a
+bit-exact wall-clock passthrough. Monitor frame time and underruns.
+
+The worker binds only loopback, but has no authentication, encryption,
+or multi-client isolation. Use it only as a local developer test service;
+do not expose it to a network. A single session is supported. A second
+instance cannot independently stream until the first disconnects.
+
+## 3. Create the CUDA Python environment
+
+```powershell
+.\windows\scripts\setup-worker.ps1
+```
+
+This clones the fork at the pinned revision and installs PyTorch 2.8.0
+from the CUDA 12.8 wheel index and its minimal supporting Python packages.
+It deliberately does not install the inherited JAX, TFLite, MLX or Linux-only
+CLI stack. The script verifies CUDA visibility. The dependency selection
+has been source-audited but not installed or executed on a Windows machine.
+
+## 4. Download weights separately
+
+Review the model cards and applicable terms. Run these commands only for
+the models you want. Use locally trusted checkpoints/torchscript files;
+do not substitute arbitrary pickle or remote Python code.
+
+```powershell
+$Py = ".\windows\.venv\Scripts\python.exe"
+$Assets = "C:\MRT\assets"
+$MRT3 = "C:\MRT\mrt3"
+$Style = "C:\MRT\musiccoca"
+# MRT2: Google raw combined checkpoints, not .mlxfn or Transformers weights.
+& $Py -c "from huggingface_hub import hf_hub_download; hf_hub_download('google/magenta-realtime-2', 'checkpoints/mrt2_small.safetensors', local_dir=r'$Assets')"
+& $Py -c "from huggingface_hub import hf_hub_download; hf_hub_download('google/magenta-realtime-2', 'checkpoints/mrt2_base.safetensors', local_dir=r'$Assets')"
+# MRT3: fork's converted model and combined codec.
+& $Py -c "from huggingface_hub import hf_hub_download; [hf_hub_download('magenta-community/magenta-realtime-3', f, local_dir=r'$MRT3') for f in ['mrt3_base.safetensors','spectrostream.safetensors']]"
+# MusicCoCa: TorchScript resources used for text prompts by either model.
+& $Py -c "from huggingface_hub import hf_hub_download; [hf_hub_download('magenta-torch/magenta-rt-musiccoca-torch', f, local_dir=r'$Style') for f in ['text_encoder.pt','quantizer.pt','spm.model']]"
+```
+
+These paths are inferred from the pinned fork's actual loader and download
+code; remote availability, access terms and hashes are not verified in
+this milestone. A blank prompt works without MusicCoCa.
+
+## 5. Model sessions
+
+Close the echo worker and disconnect the plugin. Start ONE of these:
+
+```powershell
+& $Py .\windows\worker.py --model mrt2_small --assets-root $Assets --musiccoca-dir $Style
+# or
+& $Py .\windows\worker.py --model mrt2_base --assets-root $Assets --musiccoca-dir $Style
+# or
+& $Py .\windows\worker.py --model mrt3 --model-dir $MRT3 --musiccoca-dir $Style
+# If graph capture fails, an explicit eager run is also available:
+& $Py .\windows\worker.py --model mrt3 --model-dir $MRT3 --musiccoca-dir $Style --eager
+```
+
+Wait for the listening message before clicking Connect. Enable MIDI
+conditioning for MRT2; MRT3 responds to audio input and style rather than
+the MRT2 MIDI notes. Change models by stopping/restarting the worker.
+Both applications use the same processor. The first release target is a
+stereo VST3 effect that accepts MIDI, not a separate VST3 instrument.
+
+## Tests
+
+Portable core with no JUCE or inference dependency:
+
+```powershell
+cmake -S windows -B windows/build-core -DMRT_BUILD_HOST=OFF
+cmake --build windows/build-core --config Release
+ctest --test-dir windows/build-core -C Release --output-on-failure
+py -3.12 -m unittest discover -s windows/tests -v
+```
+
+C++ tests cover SPSC wrap/ordering under concurrency, original MIDI
+onset/release latching, unsupported sample rate, worker connect/disconnect,
+in-place stereo output, and basic input/output handling. Python tests cover
+echo, fragmented TCP reads, malformed metadata, and truncated frames.
+The C++ portable tests were run with g++ on Linux and all five Python
+tests passed. No Windows JUCE compilation, DAW loading, CUDA inference,
+model downloads or long-session benchmarks have yet been completed.
+
+## Remaining steps toward full function
+
+1. Compile/test under MSVC, validate WASAPI/ASIO support and VST3 host scanning.
+2. Validate MRT2-small, then MRT2-base and MRT3 on real RTX hardware. Benchmark
+   p50/p95/p99 frame time against the 40 ms budget, VRAM, startup cost and
+   long sessions; optimize MRT2 streaming and bounded cache/history management.
+3. Add 44.1/96 kHz and other host rates using a proper bidirectional streaming
+   resampler, latency reporting, transport behavior, and full underrun recovery.
+4. Replace prototype loopback transport with a supervised local service
+   (named pipe/shared memory or authenticated per-session transport), including
+   crash recovery, cancellation, model selector, and multi-instance policy.
+5. Add parameter automation, full conditioning (drums, style audio, CFG, roles,
+   mirror/other MRT3 controls), MIDI timing, a dedicated instrument target if
+   needed, model/resource management and installers. Existing upstream examples
+   and UI are not yet feature-equivalent.
+6. Run long GPU stress tests, DAW compatibility checks and licensing review
+   before calling this a production release.

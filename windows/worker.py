@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Local, single-session inference worker; never imported into the DAW."""
+import argparse
+import gc
+import json
+import math
+import socket
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+HOST, PORT = "127.0.0.1", 48329
+FRAME_SAMPLES = 1920
+FRAME_BYTES = FRAME_SAMPLES * 2 * 4
+MAX_META = 65536
+TORCH_COMMIT = "a67c9901523efaeb0b7fae3943547e0e809c0341"
+
+
+def recv_exact(sock, size, allow_eof=False):
+    buf = bytearray()
+    while len(buf) < size:
+        data = sock.recv(size - len(buf))
+        if not data:
+            if allow_eof and not buf:
+                return None
+            raise EOFError("Truncated frame")
+        buf.extend(data)
+    return bytes(buf)
+
+
+def validate(meta):
+    if not isinstance(meta, dict):
+        raise ValueError("Expected metadata object")
+    seq = meta.get("seq")
+    if type(seq) is not int or not 0 <= seq <= 0x7fffffff:
+        raise ValueError("Invalid sequence")
+    prompt = meta.get("prompt")
+    if not isinstance(prompt, str) or len(prompt.encode("utf-8")) > 4096:
+        raise ValueError("Invalid prompt")
+    temperature = meta.get("temperature")
+    if type(temperature) not in (float, int) or not math.isfinite(temperature) or not 0 <= temperature <= 3:
+        raise ValueError("Invalid temperature")
+    top_k = meta.get("top_k")
+    if type(top_k) is not int or not 1 <= top_k <= 1024:
+        raise ValueError("Invalid top_k")
+    notes = meta.get("notes")
+    if not isinstance(notes, list) or len(notes) != 128 or any(
+        type(n) is not int or n not in (-1, 0, 1, 2) for n in notes
+    ):
+        raise ValueError("Invalid MIDI notes")
+
+
+def read_request(sock):
+    header = recv_exact(sock, 8, allow_eof=True)
+    if header is None:
+        return None
+    magic, length = struct.unpack("<4sI", header)
+    if magic != b"MRT1" or not 0 < length <= MAX_META:
+        raise ValueError("Invalid request header")
+    meta = json.loads(recv_exact(sock, length).decode("utf-8"))
+    pcm = recv_exact(sock, FRAME_BYTES)
+    return meta, pcm
+
+
+def reply(sock, meta, pcm=b""):
+    payload = json.dumps(meta, ensure_ascii=True, allow_nan=False).encode("utf-8")
+    if not 0 < len(payload) <= MAX_META:
+        raise ValueError("Invalid response metadata length")
+    sock.sendall(struct.pack("<4sI", b"MRO1", len(payload)) + payload + pcm)
+
+
+class Echo:
+    name = "echo"
+
+    def reset(self):
+        pass
+
+    def process(self, meta, pcm):
+        return pcm
+
+
+class TorchAdapter:
+    def __init__(self, args):
+        repo = args.torch_repo.resolve()
+        if not (repo / "magenta_rt" / "torch").is_dir():
+            raise FileNotFoundError(f"Missing pinned PyTorch fork: {repo}")
+        revision = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+        if revision != TORCH_COMMIT:
+            raise RuntimeError(f"Expected PyTorch fork {TORCH_COMMIT}, got {revision}")
+        sys.path.insert(0, str(repo))
+        import numpy as np
+        import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable; install CUDA-enabled PyTorch and an NVIDIA driver.")
+        if not torch.cuda.is_bf16_supported():
+            raise RuntimeError("This development backend requires CUDA bfloat16 support.")
+        self.np = np
+        self.torch = torch
+        self.args = args
+        self.style_model = None
+        self.prompt = None
+        self.tokens = None
+        print(f"CUDA: {torch.cuda.get_device_name(0)}, PyTorch {torch.__version__}", flush=True)
+
+    def style(self, prompt):
+        if prompt != self.prompt:
+            if not prompt:
+                tokens = None
+            else:
+                if self.style_model is None:
+                    from magenta_rt.torch.musiccoca import MusicCoCa
+                    require_files(self.args.musiccoca_dir, ["text_encoder.pt", "quantizer.pt", "spm.model"])
+                    self.style_model = MusicCoCa(resource_dir=str(self.args.musiccoca_dir), device="cpu")
+                tokens = self.style_model.embed_tokens(prompt)
+            self.prompt, self.tokens = prompt, tokens
+        return self.tokens
+
+    def encode(self, audio):
+        audio = self.np.asarray(audio, dtype=self.np.dtype("<f4"))
+        if audio.shape == (0, 2):
+            audio = self.np.zeros((FRAME_SAMPLES, 2), dtype="<f4")
+        if audio.shape != (FRAME_SAMPLES, 2):
+            raise RuntimeError(f"Unexpected model output shape {audio.shape}")
+        return self.np.nan_to_num(audio, nan=0, posinf=0, neginf=0).astype("<f4", copy=False).tobytes()
+
+
+def require_files(root, filenames):
+    if root is None:
+        raise ValueError(f"Provide a local model/resource directory containing {', '.join(filenames)}.")
+    for filename in filenames:
+        if not (root / filename).is_file():
+            raise FileNotFoundError(root / filename)
+
+
+class MRT2(TorchAdapter):
+    def __init__(self, args):
+        super().__init__(args)
+        from magenta_rt import paths
+        from magenta_rt.torch import MagentaRT2
+
+        if args.assets_root is None:
+            raise ValueError("MRT2 requires --assets-root.")
+        require_files(args.assets_root / "checkpoints", [args.model + ".safetensors"])
+        paths.set_magenta_home(args.assets_root)
+        self.model = MagentaRT2(size=args.model, device="cuda", dtype=self.torch.bfloat16, compile=False)
+        self.name = args.model + " (eager)"
+        self.reset()
+
+    def reset(self):
+        self.state = None
+
+    def process(self, meta, pcm):
+        # MRT2 is note/style-to-audio; PCM only clocks the session.
+        with self.torch.no_grad():
+            audio, self.state = self.model.generate(
+                style=self.style(meta["prompt"]),
+                notes=meta["notes"], frames=1, seed=self.args.seed,
+                temperature=meta["temperature"], top_k=meta["top_k"], state=self.state,
+            )
+        return self.encode(audio)
+
+
+class MRT3(TorchAdapter):
+    def __init__(self, args):
+        super().__init__(args)
+        from magenta_rt.torch.mrt3_engine import A2AEngine, load_models
+
+        require_files(args.model_dir, ["mrt3_base.safetensors", "spectrostream.safetensors"])
+        models = load_models(str(args.model_dir), device="cuda", dtype=self.torch.bfloat16)
+        with self.torch.no_grad():
+            self.engine = A2AEngine(*models, use_graph=not args.eager)
+            try:
+                self.engine.capture()
+                self.name = "MRT3 (eager)" if args.eager else "MRT3 (CUDA graph)"
+            except Exception as exc:
+                if args.eager:
+                    raise
+                print(f"CUDA graph warm-up failed: {exc}. Trying eager mode.", flush=True)
+                self.engine = None
+            if self.engine is None:
+                gc.collect()
+                self.torch.cuda.empty_cache()
+                self.engine = A2AEngine(*models, use_graph=False)
+                self.engine.capture()
+                self.name = "MRT3 (eager fallback)"
+        self.reset()
+
+    def reset(self):
+        self.engine.reset()
+        self.engine.set_controls(seed=self.args.seed)
+        self.last_controls = None
+
+    def process(self, meta, pcm):
+        frame = self.np.frombuffer(pcm, dtype="<f4").reshape(FRAME_SAMPLES, 2).copy()
+        frame = self.np.clip(self.np.nan_to_num(frame, nan=0, posinf=0, neginf=0), -1, 1)
+        settings = (meta["prompt"], meta["temperature"], meta["top_k"])
+        with self.torch.no_grad():
+            if settings != self.last_controls:
+                self.engine.set_controls(style=self.style(settings[0]), temperature=settings[1], top_k=settings[2])
+                self.last_controls = settings
+            # MRT3 is audio-to-audio. MIDI conditioning is MRT2-only.
+            audio = self.engine.process(frame)
+        return self.encode(audio)
+
+
+def serve_connection(sock, backend):
+    backend.reset()
+    sock.settimeout(15.0)
+    while True:
+        request = read_request(sock)
+        if request is None:
+            return
+        meta, pcm = request
+        seq = meta.get("seq", -1) if isinstance(meta, dict) else -1
+        try:
+            validate(meta)
+            audio = backend.process(meta, pcm)
+            if len(audio) != FRAME_BYTES:
+                raise ValueError("Wrong output frame length")
+        except Exception as exc:
+            # Do not continue a potentially partially-advanced model session.
+            reply(sock, {"seq": seq if type(seq) is int else -1,
+                         "ok": False, "error": str(exc)[:4096]})
+            raise
+        reply(sock, {"seq": seq, "ok": True, "model": backend.name}, audio)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=("echo", "mrt2_small", "mrt2_base", "mrt3"), default="echo")
+    parser.add_argument("--torch-repo", type=Path, default=Path(__file__).parent / ".deps" / "torch")
+    parser.add_argument("--assets-root", type=Path)
+    parser.add_argument("--model-dir", type=Path)
+    parser.add_argument("--musiccoca-dir", type=Path)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--eager", action="store_true", help="Disable MRT3 CUDA graph capture")
+    args = parser.parse_args()
+    backend = Echo() if args.model == "echo" else MRT3(args) if args.model == "mrt3" else MRT2(args)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind((HOST, PORT))
+        listener.listen(1)
+        print(f"{backend.name}: listening on {HOST}:{PORT} (one client at a time)", flush=True)
+        while True:
+            conn, addr = listener.accept()
+            with conn:
+                print(f"Client connected: {addr}", flush=True)
+                try:
+                    serve_connection(conn, backend)
+                except (EOFError, OSError, ValueError, RuntimeError) as exc:
+                    print(f"Session ended: {exc}", flush=True)
+                print("Client disconnected.", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
