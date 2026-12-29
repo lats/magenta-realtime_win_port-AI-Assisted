@@ -593,6 +593,57 @@ separate projections are used. If CUDA becomes unusable, restart
 with `--mrt3-qkv-mode separate` (the default). This is opt-in, and
 the actual Windows CUDA performance and parity have yet to be tested.
 
+Confirmed on the RTX 4060: fused mode passed functionally, 47.253 ms
+mean, 49.602 ms p95, 50.111 ms p99, 0.847x real-time and 4,851.3 MiB
+peak allocated. The synchronized Depthformer profile was 36.650 ms.
+Fusion gained only 0.175 ms mean versus sliced logits alone; p95
+increased. Retain the BF16 modes as references rather than expecting
+these small changes to reach sustained real-time.
+
+### Native 8-bit projection feasibility benchmark
+
+Before changing model precision, run the standalone synthetic CUDA
+benchmark with the existing PyTorch 2.8 / CUDA 12.8 environment.
+It does not load, convert or download model files, install packages,
+or modify the worker. The RTX 4060's Ada architecture (SM 8.9) is
+supported by the pinned PyTorch native FP8 operator, but throughput
+at the actual two-row CFG batch size must be measured.
+
+Stop the inference worker first, then run:
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\quant_bench.py --warmup 8 --repeats 40
+```
+
+The graph benchmarks rotate through the six depth layers (24 projection
+matmuls with fused depth QKV, 144 MiB of BF16 weights) and one pair
+of conditioning/temporal blocks (16 matmuls, 408 MiB of BF16
+weights). This avoids repeatedly timing a single hot cached matrix.
+The estimates multiply bundle timings by 12 and 10 respectively,
+matching the pinned MRT3 layer/codebook counts. The tested modes are:
+
+- BF16 reference with the original projection layouts and FFN bias.
+- FP8 E4M3 tensor-wise weight and dynamic activation scaling with two
+  actual rows, both unpadded and padded to 16 rows.
+- FP8 prequantized inputs, only as an optimistic lower bound on
+  projection latency; real autoregressive activations change.
+- INT8 weight and activation inference via native `_int_mm`, padded
+  to 32 rows (PyTorch 2.8 requires M > 16), with per-output weight
+  scales and int32-to-BF16 dequantization. This is W8A8, **not**
+  specialized INT8 weight-only GEMV.
+
+The JSON reports graph timings, per-frame projection estimates,
+synthetic numerical errors and unsupported CUDA operator cases.
+These projections omit attention, normalization, activation functions,
+sampling, embeddings, codec, and actual model activation dependencies.
+Their estimates are useful for choosing a precision experiment but
+are not guarantees of full-model latency, quality or VRAM savings.
+An unavailable kernel is reported rather than substituted by an
+unrelated implementation. Real weights, calibrated activation/quality
+checks, and a paced audio benchmark are still required before any
+quantized mode can become a real-time option.
+
 ## Tests
 
 Portable core with no JUCE or inference dependency:
