@@ -1,8 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 param([string]$BuildDir = '', [string]$JucePath = '')
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'use-storage.ps1')
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $BuildDir) { $BuildDir = Join-Path $Root 'build' }
+foreach ($ProjectPath in @($BuildDir, $JucePath)) {
+    if ($ProjectPath) {
+        & py -3.12 -B (Join-Path $Root 'storage.py') check $ProjectPath
+        if ($LASTEXITCODE -ne 0) { throw 'Build and JUCE paths must be on D:' }
+    }
+}
 $ArgsList = @('-S', $Root, '-B', $BuildDir, '-G', 'Visual Studio 17 2022', '-A', 'x64')
 if ($JucePath) { $ArgsList += "-DMRT_JUCE_PATH=$JucePath" }
 cmake @ArgsList

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Dot-source this script in each PowerShell session before project commands.
+$MrtStorageScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'storage.py'
+$MrtStorageJson = & py -3.12 -B $MrtStorageScript env
+if ($LASTEXITCODE -ne 0) { throw 'D: project storage setup failed' }
+$MrtStorageValues = $MrtStorageJson | ConvertFrom-Json
+foreach ($Entry in $MrtStorageValues.PSObject.Properties) {
+    [Environment]::SetEnvironmentVariable($Entry.Name, [string]$Entry.Value, 'Process')
+}
+$MrtDataRoot = $env:MRT_DATA_ROOT
+$Assets = Join-Path $MrtDataRoot 'assets'
+$MRT3Assets = Join-Path $MrtDataRoot 'mrt3'
+$MRT3 = $MRT3Assets
+$Style = Join-Path $MrtDataRoot 'musiccoca'
+$Py = Join-Path (Split-Path -Parent $PSScriptRoot) '.venv\Scripts\python.exe'
+Write-Host "Magenta project storage: $MrtDataRoot"

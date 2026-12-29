@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'use-storage.ps1')
 $Root = Split-Path -Parent $PSScriptRoot
 $Venv = Join-Path $Root '.venv'
 $TorchRepo = Join-Path $Root '.deps/torch'

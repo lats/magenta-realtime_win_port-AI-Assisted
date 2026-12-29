@@ -37,6 +37,45 @@ Pinned JUCE: 8.0.10 (`3af3ce009f6a02f6fa651008fffb5b41743a9fab`).
 Pinned [PyTorch fork](https://github.com/multimodalart/magenta-realtime-torch/tree/a67c9901523efaeb0b7fae3943547e0e809c0341).
 No Python/LibTorch/CUDA headers are required to build the host.
 
+## D: project storage policy
+
+On Windows, keep the checkout on D:. By default project data is placed in
+a sibling directory named `MagentaRTWindows` (for example
+`D:\SoftTools\MagentaMST\MagentaRTWindows`). Set an alternative D: path
+with `$env:MRT_DATA_ROOT = 'D:\MagentaRTWindows'` before activation.
+No checkout/build/model/cache paths should be placed on C:.
+
+Stop all workers, DAWs using the plugin and active checkpoint downloads
+before migrating. From the repository root:
+
+```powershell
+# Preview migration of the previously recommended LOCALAPPDATA directory:
+py -3.12 -B .\windows\storage.py migrate --dry-run
+# Copy, verify SHA-256, then remove only the verified source files:
+py -3.12 -B .\windows\storage.py migrate
+# Activate D: storage for this PowerShell session:
+. .\windows\scripts\use-storage.ps1
+```
+
+Use `--keep-source` to verify a copy without deleting the originals, or
+`--source 'C:\MRT'` only if that is a separate old Magenta project folder
+you actually used. Conflicts and links abort migration without overwriting
+a destination. The script migrates project data, not unrelated/shared
+application caches or system files.
+
+Dot-source `use-storage.ps1` in each new PowerShell before downloads,
+worker/host launches, or tests; setup-worker.ps1 and build.ps1 also activate
+it themselves. It sets `$Assets`, `$MRT3Assets`, `$Style` and `$Py`, and routes
+known Hugging Face, Python, pip, CUDA, PyTorch and build temporary/cache
+locations to D: for that process and its children. Direct CUDA worker
+launches also enforce D: model/resource paths and configure its caches,
+with defaults for migrated MRT2 and raw MRT3 checkpoints. No global
+Windows environment variables are changed. The operating system, driver,
+DAW and JUCE standalone settings may still have their own default
+locations; the routing does not control unrelated system processes or
+third-party writes that ignore these environment variables. Use a D:
+plugin scan path if your DAW supports it; do not copy the bundle to C:.
+
 ## 1. Prerequisites
 
 - Windows 10/11 x64, current NVIDIA driver for CUDA 12.8 wheels, RTX 40-series.
@@ -56,7 +95,7 @@ Run from repository root in PowerShell:
 If execution policy prevents running a local script, review it first and
 use a process-scoped execution policy (not a permanent system change).
 The CMake configuration downloads the pinned JUCE source; alternatively
-pass `-JucePath C:\path\to\JUCE` for an existing matching checkout.
+pass `-JucePath D:\path\to\JUCE` for an existing matching checkout.
 
 Expected output folders:
 
@@ -66,9 +105,8 @@ windows/build/MRTWindows_artefacts/Release/VST3/
 ```
 
 Open the executable in Standalone or copy the entire generated `.vst3`
-bundle into your DAW's VST3 scan location (typically
-`C:\Program Files\Common Files\VST3`, which may require administrator
-permission). JUCE's licensing terms apply to distribution of these binaries;
+bundle into a VST3 scan location on D: configured in your DAW, if it
+supports custom VST3 paths. JUCE's licensing terms apply to distribution of these binaries;
 review them alongside the upstream Apache/model terms before distributing.
 
 ## 2. Verify host and transport first
@@ -111,10 +149,7 @@ the models you want. Use locally trusted checkpoints/torchscript files;
 do not substitute arbitrary pickle or remote Python code.
 
 ```powershell
-$Py = ".\windows\.venv\Scripts\python.exe"
-$Assets = "C:\MRT\assets"
-$MRT3 = "C:\MRT\mrt3"
-$Style = "C:\MRT\musiccoca"
+. .\windows\scripts\use-storage.ps1
 # MRT2: Google raw combined checkpoints, not .mlxfn or Transformers weights.
 & $Py -c "from huggingface_hub import hf_hub_download; hf_hub_download('google/magenta-realtime-2', 'checkpoints/mrt2_small.safetensors', local_dir=r'$Assets')"
 & $Py -c "from huggingface_hub import hf_hub_download; hf_hub_download('google/magenta-realtime-2', 'checkpoints/mrt2_base.safetensors', local_dir=r'$Assets')"
@@ -155,8 +190,7 @@ The official MRT2 Small raw checkpoint is about 1.13 GB. Its model repository
 and SHA-256 are pinned below. Review the model card and license before use.
 
 ```powershell
-$Py = ".\windows\.venv\Scripts\python.exe"
-$Assets = Join-Path $env:LOCALAPPDATA "MagentaRTWindows\assets"
+. .\windows\scripts\use-storage.ps1
 & $Py -c "import sys; from huggingface_hub import hf_hub_download; hf_hub_download('google/magenta-realtime-2', 'checkpoints/mrt2_small.safetensors', revision='010aa0dcb0dfd27b24f0ad07b4dad63e8f9521cc', local_dir=sys.argv[1])" $Assets
 $Expected = "5dd1cbc7c606c512c21de0bcb04d4818bf0a3b873d7cbb9d1556d67d3b034de3"
 if ((Get-FileHash (Join-Path $Assets "checkpoints\mrt2_small.safetensors") -Algorithm SHA256).Hash -ne $Expected) { throw "MRT2 Small checkpoint hash mismatch" }
@@ -286,8 +320,7 @@ Use the same pinned official repository revision as Small; Base's raw
 checkpoint is approximately 9.84 GB:
 
 ```powershell
-$Py = ".\windows\.venv\Scripts\python.exe"
-$Assets = Join-Path $env:LOCALAPPDATA "MagentaRTWindows\assets"
+. .\windows\scripts\use-storage.ps1
 & $Py -c "import sys; from huggingface_hub import hf_hub_download; hf_hub_download('google/magenta-realtime-2', 'checkpoints/mrt2_base.safetensors', revision='010aa0dcb0dfd27b24f0ad07b4dad63e8f9521cc', local_dir=sys.argv[1])" $Assets
 $Expected = "60f3e813d9da4a41a166c734a3074e6d54254c2fc14b0817bad6b8d25cddc044"
 if ((Get-FileHash (Join-Path $Assets "checkpoints\mrt2_base.safetensors") -Algorithm SHA256).Hash -ne $Expected) { throw "MRT2 Base checkpoint hash mismatch" }
@@ -323,8 +356,7 @@ codec to CUDA. The existing `--model-dir` converted-weights option remains
 supported. Stop other inference workers before starting MRT3.
 
 ```powershell
-$Py = ".\windows\.venv\Scripts\python.exe"
-$MRT3Assets = Join-Path $env:LOCALAPPDATA "MagentaRTWindows\mrt3"
+. .\windows\scripts\use-storage.ps1
 & $Py -c "import sys; from huggingface_hub import hf_hub_download; [hf_hub_download('google/magenta-realtime-3', f, revision='b4eaeb3df0d2ff37e5b48aa0a98d3c89f0c69007', local_dir=sys.argv[1]) for f in ['checkpoints/mrt3_base.safetensors','resources/spectrostream/encoder.safetensors']]" $MRT3Assets
 & $Py .\windows\worker.py --model mrt3 --mrt3-checkpoint (Join-Path $MRT3Assets "checkpoints\mrt3_base.safetensors") --mrt3-encoder (Join-Path $MRT3Assets "resources\spectrostream\encoder.safetensors")
 # In a separate PowerShell at the repository root after the worker listens:
@@ -344,7 +376,11 @@ p95 61.421 ms, p99 68.119 ms, and 0.698x real-time throughput. All measured
 frames exceeded the 40 ms deadline. If graph capture
 fails, restart with `--eager` to isolate inference from graph capture.
 Do not assume MRT2's graph performance carries over to MRT3, since the
-latter also encodes live audio.
+latter also encodes live audio. The synchronized RTX 4060 profile measured
+9.150 ms encoder features, 40.197 ms Depthformer, 11.776 ms decoder and
+4.109 ms other engine time (65.232 ms inclusive engine total). Profiling
+adds synchronization overhead compared with the 57.271 ms unprofiled
+mean; prioritize model and codec optimizations rather than socket tuning.
 
 ### MRT3 stage profiling
 

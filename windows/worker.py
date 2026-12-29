@@ -4,6 +4,7 @@ import argparse
 import gc
 import json
 import math
+import os
 import socket
 import struct
 import subprocess
@@ -374,6 +375,27 @@ def main():
     parser.add_argument("--profile", action="store_true",
                         help="Print synchronized MRT2 streaming or MRT3 stage timings at session end")
     args = parser.parse_args()
+    if os.name == "nt" and args.model != "echo":
+        # Protect direct worker launches too, not only the PowerShell setup.
+        from storage import configure_storage, d_path
+        try:
+            root, _ = configure_storage()
+            if args.model.startswith("mrt2_") and args.assets_root is None:
+                args.assets_root = root / "assets"
+            if args.model == "mrt3" and all(
+                path is None for path in (args.model_dir, args.mrt3_checkpoint, args.mrt3_encoder)
+            ):
+                args.mrt3_checkpoint = root / "mrt3" / "checkpoints" / "mrt3_base.safetensors"
+                args.mrt3_encoder = root / "mrt3" / "resources" / "spectrostream" / "encoder.safetensors"
+            if args.musiccoca_dir is None:
+                args.musiccoca_dir = root / "musiccoca"
+            for attr in ("torch_repo", "assets_root", "model_dir", "mrt3_checkpoint",
+                         "mrt3_encoder", "musiccoca_dir"):
+                value = getattr(args, attr)
+                if value is not None:
+                    setattr(args, attr, d_path(value))
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     if args.mrt3_checkpoint is not None or args.mrt3_encoder is not None:
         if args.model != "mrt3" or args.model_dir is not None or args.mrt3_checkpoint is None or args.mrt3_encoder is None:
             parser.error("--mrt3-checkpoint and --mrt3-encoder must be used together with --model mrt3, without --model-dir")
