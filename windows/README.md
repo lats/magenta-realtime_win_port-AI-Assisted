@@ -22,10 +22,11 @@ mutex acquisitions. The bridge sends 1920 stereo samples (40 ms at 48 kHz)
 per request. Upstream MIDI onset latching is retained. A small shared ring
 buffer fix acquires the consumer cursor before the producer reuses storage.
 
-The worker loads one model per process. MRT2 uses the fork's stateful
-`MagentaRT2.generate(..., frames=1, state=...)`, including changing prompts
-and note conditioning; its first three frames may be silent as the codec
-warms up. MRT3 uses `A2AEngine.process` with a 40 ms audio input frame and
+The worker loads one model per process. MRT2 defaults to the pinned fork's incremental `decode_stream` and
+functional `step_f` API, caching style/note conditioning until it changes.
+The original overlap-save `generate(..., frames=1, state=...)` path remains
+available via `--mrt2-mode reference`. The incremental codec has one frame
+of lookahead; the reference path's first three frames may be silent. MRT3 uses `A2AEngine.process` with a 40 ms audio input frame and
 persistent engine state. Both use bfloat16 CUDA; MRT3 tries CUDA graph
 capture and falls back to eager execution if possible. A fatal CUDA error can
 still require restarting the worker. MRT2 currently uses eager inference
@@ -182,6 +183,45 @@ the worker to be started with MusicCoCa resources.
 To verify the diagnostic client without a GPU/weights, run the echo worker,
 then use `--expect-model echo` instead. Disconnect the test client before
 using the DAW. Use `nvidia-smi` in another terminal for GPU/VRAM information.
+
+## MRT2 performance comparison on RTX 4060
+
+The initial Windows smoke test completed functionally: 100/100 active
+output frames, mean 105.937 ms, p95 125.829 ms and 0.378x real-time.
+The card reported 1923 MiB total used (including other GPU processes),
+with 21–41% utilization during generation. This is a measured baseline,
+not a prediction of incremental-mode performance.
+
+Stop all workers and disconnect hosts before changing options.
+Use the same seed, model, assets, prompt, 10 warm-up frames and 100 measured
+frames for comparisons. The default streaming path avoids repeatedly
+decoding a 16-frame left-context window and re-encoding unchanged
+conditioning. On each connection it resets transformer state, sampling RNG
+and codec state. Mid-stream style, MIDI, temperature and top-k are preserved.
+
+```powershell
+& $Py .\windows\worker.py --model mrt2_small --assets-root $Assets --mrt2-mode streaming
+# In a separate terminal:
+py -3.12 .\windows\smoke_test.py --expect-model mrt2_small --frames 100 --warmup 10
+```
+
+For the original behavior, restart the worker with `--mrt2-mode reference`.
+Model identifiers in the output indicate which mode was tested. The
+incremental codec can return active audio sooner than the reference
+(overlap-save) decoder, so startup-frame counts may differ.
+
+If streaming is still outside the 40 ms budget, repeat the smoke test after
+restarting the worker with `--mrt2-mode streaming --profile`. The worker
+prints a JSON breakdown of style, conditioning, Depthformer, streaming
+codec, and PCM wall time upon client disconnect. It synchronizes CUDA at
+stage boundaries, excludes the first 10 frames and intentionally adds
+diagnostic overhead. Do not use profiling mode to measure normal
+throughput. Use the ordinary smoke-test timings for real-time performance.
+
+No model quantization, CUDA graph capture or compilation changes have been
+introduced for MRT2 in this step. The state/control behavior and profiler
+are tested with fakes, but actual GPU performance and codec parity need a
+Windows run. Reference mode remains available for debugging.
 
 ## Tests
 

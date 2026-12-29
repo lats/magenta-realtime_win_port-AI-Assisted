@@ -165,27 +165,55 @@ class MRT2(TorchAdapter):
         super().__init__(args)
         from magenta_rt import paths
         from magenta_rt.torch import MagentaRT2
+        from magenta_rt.torch.system import make_sampler, _float_to_int16
+        from mrt2_stream import MRT2Stream
 
         if args.assets_root is None:
             raise ValueError("MRT2 requires --assets-root.")
         require_files(args.assets_root / "checkpoints", [args.model + ".safetensors"])
         paths.set_magenta_home(args.assets_root)
         self.model = MagentaRT2(size=args.model, device="cuda", dtype=self.torch.bfloat16, compile=False)
-        self.name = args.model + " (eager)"
-        self.reset()
+        self.float_to_int16 = _float_to_int16
+        self.stream = None
+        self.state = None
+        if args.mrt2_mode == "streaming":
+            self.stream = MRT2Stream(self.model, self.torch, make_sampler, args.seed, args.profile)
+            self.name = args.model + " (streaming eager)"
+        else:
+            self.name = args.model + " (eager reference)"
 
     def reset(self):
         self.state = None
+        if self.stream is not None:
+            self.stream.reset()
+
+    def report_session(self):
+        if self.stream is not None:
+            self.stream.report()
 
     def process(self, meta, pcm):
         # MRT2 is note/style-to-audio; PCM only clocks the session.
         with self.torch.no_grad():
-            audio, self.state = self.model.generate(
-                style=self.style(meta["prompt"]),
-                notes=meta["notes"], frames=1, seed=self.args.seed,
-                temperature=meta["temperature"], top_k=meta["top_k"], state=self.state,
-            )
-        return self.encode(audio)
+            if self.stream is None:
+                audio, self.state = self.model.generate(
+                    style=self.style(meta["prompt"]),
+                    notes=meta["notes"], frames=1, seed=self.args.seed,
+                    temperature=meta["temperature"], top_k=meta["top_k"], state=self.state,
+                )
+                return self.encode(audio)
+
+            style = self.stream.stage("style", lambda: self.style(meta["prompt"]))
+            audio = self.stream.frame(style, meta["notes"], meta["temperature"], meta["top_k"])
+
+            def encode_pcm():
+                wav = audio[0].float().cpu().numpy()
+                # Match upstream generate()'s gain, rounding and PCM scaling.
+                i16 = self.float_to_int16(wav)
+                return self.encode(i16.astype(self.np.float32) / 32768.0)
+
+            result = self.stream.stage("pcm", encode_pcm)
+            self.stream.finish_frame()
+            return result
 
 
 class MRT3(TorchAdapter):
@@ -262,7 +290,13 @@ def main():
     parser.add_argument("--musiccoca-dir", type=Path)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--eager", action="store_true", help="Disable MRT3 CUDA graph capture")
+    parser.add_argument("--mrt2-mode", choices=("streaming", "reference"), default="streaming",
+                        help="Incremental codec and cached conditioning, or original generate() path")
+    parser.add_argument("--profile", action="store_true",
+                        help="Print synchronized MRT2 streaming stage timings at session end")
     args = parser.parse_args()
+    if args.profile and (not args.model.startswith("mrt2_") or args.mrt2_mode != "streaming"):
+        parser.error("--profile requires MRT2 streaming mode")
     backend = Echo() if args.model == "echo" else MRT3(args) if args.model == "mrt3" else MRT2(args)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((HOST, PORT))
@@ -280,6 +314,10 @@ def main():
                     serve_connection(conn, backend)
                 except (EOFError, OSError, ValueError, RuntimeError) as exc:
                     print(f"Session ended: {exc}", flush=True)
+                finally:
+                    report = getattr(backend, "report_session", None)
+                    if report is not None:
+                        report()
                 print("Client disconnected.", flush=True)
 
 
