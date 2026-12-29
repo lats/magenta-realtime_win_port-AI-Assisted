@@ -551,6 +551,48 @@ retained; if CUDA becomes unusable, restart with
 `--mrt3-logit-mode full`. The new mode is opt-in and requires
 Windows GPU validation.
 
+Confirmed on the RTX 4060 with encoder and token graphs: startup
+projection and greedy/seeded token parity passed, 47.428 ms mean,
+49.064 ms p95, 49.984 ms p99, 0.843x real-time, 4,815.5 MiB peak
+allocated. Compared with token graphs alone, this improved the mean
+by only 0.207 ms and p95 worsened. The synchronized profile showed
+36.968 ms in the complete Depthformer and 11.585 ms in the
+streaming decoder; profile timings are not ordinary throughput.
+
+### Experimental MRT3 packed BF16 depth Q/K/V
+
+The six depth self-attention blocks each compute Q, K, V separately
+from the same normalized activation on every one of 12 autoregressive
+codebook steps. Pack each block's three BF16 weight matrices together
+once and use one matrix multiply instead of three. This replaces
+216 projection matmuls per frame with 72 (144 fewer), without reducing
+the mathematical work or changing the precision. Retain the original
+weights, so the extra packed storage is about 36 MiB. This applies only
+to the six depth blocks, not the much larger temporal/conditioning
+attention weights. The original rotary embeddings, attention, KV
+cache and sampler run unchanged. Dispatch is scoped to a single depth
+step; CUDA replay uses stable packed storage, not Python caching.
+Startup compares every Q/K/V projection numerically and checks exact
+greedy and seeded stochastic samples before installing the optimized
+method. No persistent cache or RNG changes occur during verification.
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\worker.py --model mrt3 --mrt3-encoder-mode graph --mrt3-token-mode graph --mrt3-logit-mode sliced --mrt3-qkv-mode fused
+# Second PowerShell:
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 100 --warmup 60
+```
+
+Compare to the 47.428 ms mean and 49.064 ms p95 sliced-logit
+baseline, using the same eager decoder. Expect the model string to
+include `+ fused depth QKV` and the session report to show
+`"qkv_mode": "fused"`. Repeat with `--profile` after measuring
+ordinary throughput. If parity validation fails, the original
+separate projections are used. If CUDA becomes unusable, restart
+with `--mrt3-qkv-mode separate` (the default). This is opt-in, and
+the actual Windows CUDA performance and parity have yet to be tested.
+
 ## Tests
 
 Portable core with no JUCE or inference dependency:

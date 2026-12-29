@@ -268,6 +268,24 @@ class MRT3(TorchAdapter):
         models = load_mrt3(load_models, self.torch, args.model_dir,
                            args.mrt3_checkpoint, args.mrt3_encoder)
         self.report_cuda_memory("MRT3 model loaded")
+        self.qkv_fusion = None
+        if args.mrt3_qkv_mode == "fused":
+            from mrt3_qkv import MRT3FusedQKV
+            print("Preparing MRT3 fused BF16 depth Q/K/V projections and checking token parity...", flush=True)
+            try:
+                self.qkv_fusion = MRT3FusedQKV(models[0], self.torch)
+            except Exception as exc:
+                print(f"MRT3 fused depth QKV unavailable: {exc}. Using original projections.", flush=True)
+            if self.qkv_fusion is not None:
+                self.qkv_fusion.install()
+                print("MRT3 fused depth QKV ready; startup greedy and seeded token parity passed.", flush=True)
+            else:
+                try:
+                    gc.collect()
+                    self.torch.cuda.synchronize()
+                    self.torch.cuda.empty_cache()
+                except Exception as exc:
+                    raise RuntimeError("MRT3 QKV setup failed; restart with --mrt3-qkv-mode separate") from exc
         self.logit_slice = None
         if args.mrt3_logit_mode == "sliced":
             from mrt3_logit_slice import MRT3LogitSlice
@@ -304,6 +322,8 @@ class MRT3(TorchAdapter):
                 self.engine = A2AEngine(*models, use_graph=False)
                 self.engine.capture()
                 self.name = "MRT3 (eager fallback)"
+        if self.qkv_fusion is not None:
+            self.name = self.name.removesuffix(")") + " + fused depth QKV)"
         if self.logit_slice is not None:
             self.name = self.name.removesuffix(")") + " + sliced logits)"
         self.encoder_graph = None
@@ -389,6 +409,7 @@ class MRT3(TorchAdapter):
             "input_frames": self.engine.frames_in,
             "generated_frames": self.engine.frames_generated,
             "logit_mode": "sliced" if self.logit_slice is not None else "full",
+            "qkv_mode": "fused" if self.qkv_fusion is not None else "separate",
             "encoder_mode": "CUDA graph" if self.encoder_graph else "eager",
             "encoder_eager_frames": (self.encoder_graph.eager_frames if self.encoder_graph
                                      else self.engine.frames_generated),
@@ -484,6 +505,8 @@ def main():
                         help="Original MRT3 decoder (default) or experimental stateful CUDA graph")
     parser.add_argument("--mrt3-token-mode", choices=("eager", "graph"), default="eager",
                         help="Original token ops or experimental exact RVQ/embedding CUDA graphs")
+    parser.add_argument("--mrt3-qkv-mode", choices=("separate", "fused"), default="separate",
+                        help="Original depth Q/K/V projections or experimental packed BF16 depth QKV")
     parser.add_argument("--mrt3-logit-mode", choices=("full", "sliced"), default="full",
                         help="Original vocabulary projection or experimental codebook-specific BF16 projection")
     parser.add_argument("--mrt2-load", choices=("auto", "cpu", "direct"), default="auto",
@@ -493,6 +516,8 @@ def main():
     parser.add_argument("--profile", action="store_true",
                         help="Print synchronized MRT2 streaming or MRT3 stage timings at session end")
     args = parser.parse_args()
+    if args.mrt3_qkv_mode == "fused" and args.model != "mrt3":
+        parser.error("--mrt3-qkv-mode fused requires --model mrt3")
     if args.mrt3_logit_mode == "sliced" and args.model != "mrt3":
         parser.error("--mrt3-logit-mode sliced requires --model mrt3")
     if "graph" in (args.mrt3_encoder_mode, args.mrt3_decoder_mode, args.mrt3_token_mode) and (args.model != "mrt3" or args.eager):
