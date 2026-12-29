@@ -765,6 +765,76 @@ test to assess sustained deadline compliance:
 & $Py .\windows\smoke_test.py --expect-model mrt3 --frames 1500 --warmup 60 --paced
 ```
 
+Confirmed full `temporal-depth` on RTX 4060: 196 matrices converted,
+184 packed kernels; mean selected codebook logit RMSE 0.025601,
+35.42% same-seed token agreement (17/48), numerical gate passed.
+Session-end allocation was 2,639.3 MiB. Unprofiled mean 38.145 ms,
+p95 39.549 ms, p99 41.428 ms, 3/100 deadline misses. Synchronized
+Depthformer was 28.226 ms, decoder 10.612 ms. Paced 1,500-frame test:
+59.999 seconds, 38.053 ms mean, 38.713 ms p95, 39.937 ms p99,
+42.477 ms maximum, 15 missed round-trip deadlines (1%), 1.051x
+mean throughput, and functional/p95 pass. There were 1,492 active
+frames and an output peak of 2.60261297. Quality remains unverified;
+this is not a zero-underrun DAW qualification. Profiling explicitly
+synchronizes GPU stages and should not be used as the real-time gate.
+
+### Experimental FP32 streaming decoder geometry optimizations
+
+The pinned SpectroStream decoder implements transpose convolution as
+zero insertion, explicit padding and ordinary cross-correlation. It
+also runs shared-weight decoder groups 0 and 1 sequentially. The
+additional `--mrt3-decoder-opt` choices are independent of the
+existing eager/graph flag:
+
+- `reference`: original FP32 streaming implementation (default).
+- `native`: prepack the seven transpose kernels as flipped IOHW
+  tensors and use native `conv_transpose2d`, cropping the full native
+  output to the original causal streaming interval.
+- `batch`: process the two shared-weight channel groups in one batch,
+  with independent group histories and original channel ordering.
+- `native-batch`: both optimizations.
+
+Normal convolutions, activation functions, causality/overlap history,
+iSTFT, codec precision and lookahead remain the original algorithms.
+Before use, compare two changing 12-frame token sequences (22
+non-empty audio frames) and the original logical state/cache tensors
+against the reference decoder. The provisional parity limits are
+relative RMSE <= 0.005 and relative maximum error <= 0.02 of the
+reference peak, with a small absolute tolerance for near-zero values.
+FP32 kernel ordering is not bit-exact. A parity/setup failure retains
+the reference decoder if CUDA is usable; a replay failure is fatal.
+The added packed transpose weights consume some memory.
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\worker.py --model mrt3 --mrt3-fp8-mode temporal-depth --mrt3-encoder-mode graph --mrt3-token-mode graph --mrt3-logit-mode sliced --mrt3-qkv-mode fused --mrt3-decoder-opt native-batch
+# Second PowerShell:
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 100 --warmup 60
+```
+
+A successful startup reports `MRT3 decoder optimization parity` and
+the session shows `"decoder_opt": "native-batch"`. Initially leave
+`--mrt3-decoder-mode` eager to isolate the optimization. Repeat with
+`--profile` for decoder-stage comparison only and without profiling
+for real-time qualification. If combined mode is rejected or slower,
+try `--mrt3-decoder-opt batch` or `--mrt3-decoder-opt native`
+individually. If it improves normal throughput, repeat the paced
+1,500-frame test; the graph mode can then be tested separately.
+These options require actual CUDA performance/parity testing.
+
+The smoke test also reports over-full-scale frame/sample counts,
+inactive-frame count and longest run, consecutive round-trip deadline
+misses, and paced schedule lateness against the original 25 Hz clock.
+Inactive audio is not necessarily transport loss. The JUCE bridge
+currently clamps incoming float PCM to [-1,1] **before** volume gain,
+so peaks above 1 can clip at the host even with reduced UI volume.
+For auditioning, opt into a worker-side trim (e.g.
+`--mrt3-output-trim-db -12`); this attenuates without hard clipping
+before the host and preserves the default raw level for benchmarks.
+It is not a limiter or a guarantee that every future sample is below
+full scale. No audio files are created by these diagnostics.
+
 ## Tests
 
 Portable core with no JUCE or inference dependency:

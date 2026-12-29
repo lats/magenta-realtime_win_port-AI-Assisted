@@ -374,6 +374,29 @@ class MRT3(TorchAdapter):
                     self.torch.cuda.empty_cache()
                 except Exception as exc:
                     raise RuntimeError("CUDA capture failed; restart with --mrt3-encoder-mode eager") from exc
+        self.decoder_opt = None
+        if args.mrt3_decoder_opt != "reference":
+            from magenta_rt.torch import spectrostream
+            from mrt3_decoder_opt import MRT3DecoderOpt
+            print(f"Preparing MRT3 decoder optimization {args.mrt3_decoder_opt} and checking FP32 audio/cache parity...", flush=True)
+            try:
+                self.decoder_opt = MRT3DecoderOpt(self.engine, self.torch, spectrostream,
+                                                   args.mrt3_decoder_opt, FRAME_SAMPLES)
+            except Exception as exc:
+                print(f"MRT3 decoder optimization unavailable: {exc}. Using reference decoder.", flush=True)
+            if self.decoder_opt is not None:
+                self.decoder_opt.install()
+                self.name = self.name.removesuffix(")") + f" + decoder {self.decoder_opt.mode})"
+            else:
+                try:
+                    gc.collect()
+                    self.torch.cuda.synchronize()
+                    self.torch.cuda.empty_cache()
+                except Exception as exc:
+                    raise RuntimeError("MRT3 decoder setup failed; restart with --mrt3-decoder-opt reference") from exc
+        self.output_scale = 10.0 ** (args.mrt3_output_trim_db / 20.0)
+        if args.mrt3_output_trim_db:
+            print(f"MRT3 output trim: {args.mrt3_output_trim_db:g} dB (before host clipping)", flush=True)
         self.decoder_graph = None
         if args.mrt3_decoder_mode == "graph" and self.engine.graph is not None:
             from magenta_rt.torch.spectrostream import codes_to_embeddings
@@ -383,7 +406,7 @@ class MRT3(TorchAdapter):
                 decoder_graph = MRT3DecoderGraph(self.engine, self.torch, codes_to_embeddings, FRAME_SAMPLES)
                 self.decoder_graph = DecoderGraphDispatch(self.engine.dec.decode_streaming, decoder_graph)
             except Exception as exc:
-                print(f"MRT3 decoder graph unavailable: {exc}. Trying original streaming decoder.", flush=True)
+                print(f"MRT3 decoder graph unavailable: {exc}. Trying eager streaming decoder.", flush=True)
             if self.decoder_graph is not None:
                 self.engine.dec.decode_streaming = self.decoder_graph
                 self.name = self.name.removesuffix(")") + " + decoder graph)"
@@ -442,6 +465,8 @@ class MRT3(TorchAdapter):
                                      else self.engine.frames_generated),
             "encoder_graph_frames": self.encoder_graph.graph_frames if self.encoder_graph else 0,
             "decoder_mode": "CUDA graph" if self.decoder_graph else "eager",
+            "decoder_opt": self.decoder_opt.mode if self.decoder_opt is not None else "reference",
+            "output_trim_db": self.args.mrt3_output_trim_db,
             "decoder_eager_frames": (self.decoder_graph.eager_frames if self.decoder_graph
                                      else self.engine.frames_generated),
             "decoder_graph_frames": self.decoder_graph.graph_frames if self.decoder_graph else 0,
@@ -487,7 +512,8 @@ class MRT3(TorchAdapter):
             self.stage("controls", controls)
             # MRT3 is audio-to-audio. MIDI conditioning is MRT2-only.
             audio = self.stage("engine_total", lambda: self.engine.process(frame))
-        result = self.stage("output_pcm", lambda: self.encode(audio))
+        result = self.stage("output_pcm", lambda: self.encode(
+            audio if self.output_scale == 1.0 else audio * self.output_scale))
         if self.profile:
             self.profile.finish_frame()
         return result
@@ -528,6 +554,10 @@ def main():
     parser.add_argument("--eager", action="store_true", help="Disable MRT3 CUDA graph capture")
     parser.add_argument("--mrt3-encoder-mode", choices=("eager", "graph"), default="eager",
                         help="Original MRT3 encoder (default) or experimental fixed-window CUDA graph")
+    parser.add_argument("--mrt3-decoder-opt", choices=("reference", "native", "batch", "native-batch"),
+                        default="reference", help="Optional FP32 native transpose/batched stereo decoder")
+    parser.add_argument("--mrt3-output-trim-db", type=float, default=0.0,
+                        help="Optional output attenuation in dB, from -60 to 0 (before host clipping)")
     parser.add_argument("--mrt3-decoder-mode", choices=("eager", "graph"), default="eager",
                         help="Original MRT3 decoder (default) or experimental stateful CUDA graph")
     parser.add_argument("--mrt3-token-mode", choices=("eager", "graph"), default="eager",
@@ -547,6 +577,10 @@ def main():
     parser.add_argument("--profile", action="store_true",
                         help="Print synchronized MRT2 streaming or MRT3 stage timings at session end")
     args = parser.parse_args()
+    if not math.isfinite(args.mrt3_output_trim_db) or not -60 <= args.mrt3_output_trim_db <= 0:
+        parser.error("--mrt3-output-trim-db must be finite and between -60 and 0")
+    if (args.mrt3_decoder_opt != "reference" or args.mrt3_output_trim_db != 0) and args.model != "mrt3":
+        parser.error("MRT3 decoder optimization/output trim require --model mrt3")
     if args.mrt3_fp8_mode != "bf16" and args.model != "mrt3":
         parser.error("--mrt3-fp8-mode requires --model mrt3")
     if args.mrt3_qkv_mode == "fused" and args.model != "mrt3":

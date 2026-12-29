@@ -92,6 +92,25 @@ class SmokeTest(unittest.TestCase):
         self.assertFalse(report["functional_pass"])
         self.assertIsNone(report["first_active_frame"])
 
+    def test_full_scale_diagnostics_preserve_raw_output(self):
+        report = self.run_benchmark(FakeModel(2.5), "mrt2_small")
+        self.assertEqual(report["peak"], 2.5)
+        self.assertEqual(report["over_full_scale_frames"], 5)
+        self.assertEqual(report["over_full_scale_samples"], 5 * worker.FRAME_BYTES // 4)
+        self.assertEqual(report["inactive_measured_frames"], 0)
+        self.assertIsNone(report["paced_schedule_late_frames"])
+
+    def test_inactive_streak_is_not_a_transport_failure(self):
+        class Alternating(FakeModel):
+            def process(self, meta, pcm):
+                self.count += 1
+                sample = 0.0 if self.count in (5, 6, 9) else 0.1
+                return struct.pack("<f", sample) * (worker.FRAME_BYTES // 4)
+        report = self.run_benchmark(Alternating(0.1), "mrt2_small")
+        self.assertEqual(report["inactive_measured_frames"], 3)
+        self.assertEqual(report["longest_inactive_run_frames"], 2)
+        self.assertTrue(report["functional_pass"])
+
     def test_nonfinite_result_rejected(self):
         with self.assertRaisesRegex(ValueError, "Non-finite"):
             self.run_benchmark(FakeModel(float("nan")), "mrt2_small")

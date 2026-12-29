@@ -69,6 +69,10 @@ def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0,
     pcm = input_frame(expected)
     durations = []
     active = 0
+    inactive_run = longest_inactive_run = 0
+    over_full_scale_frames = over_full_scale_samples = 0
+    schedule_late_frames = 0
+    max_schedule_lateness_ms = 0.0
     first_active = None
     peak = 0.0
     observed = None
@@ -88,6 +92,10 @@ def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0,
                 if delay > 0:
                     time.sleep(delay)
             model, result, duration = exchange(sock, i + 1, prompt, pcm)
+            if paced and i >= warmup:
+                lateness_ms = max(0.0, (time.perf_counter() - target) * 1000 - FRAME_MS)
+                schedule_late_frames += int(lateness_ms > 0)
+                max_schedule_lateness_ms = max(max_schedule_lateness_ms, lateness_ms)
             if model.split(" ", 1)[0].lower() != expected:
                 raise RuntimeError(f"Expected {expected}, worker returned {model}")
             if observed is not None and observed != model:
@@ -104,10 +112,22 @@ def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0,
             if i >= warmup:
                 durations.append(duration)
                 peak = max(peak, frame_peak)
-                active += int(frame_peak > ACTIVE_PEAK)
+                if frame_peak > ACTIVE_PEAK:
+                    active += 1
+                    inactive_run = 0
+                else:
+                    inactive_run += 1
+                    longest_inactive_run = max(longest_inactive_run, inactive_run)
+                if frame_peak > 1.0:
+                    over_full_scale_frames += 1
+                    over_full_scale_samples += sum(abs(v) > 1.0 for v in values)
         measurement_seconds = time.perf_counter() - measurement_start
 
     mean = statistics.mean(durations)
+    missed_run = longest_missed_run = 0
+    for duration in durations:
+        missed_run = missed_run + 1 if duration > FRAME_MS else 0
+        longest_missed_run = max(longest_missed_run, missed_run)
     return {
         "model": observed,
         "frames": frames,
@@ -116,7 +136,11 @@ def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0,
         "measurement_seconds": round(measurement_seconds, 3),
         "first_active_frame": first_active,
         "active_measured_frames": active,
+        "inactive_measured_frames": frames - active,
+        "longest_inactive_run_frames": longest_inactive_run,
         "peak": round(peak, 8),
+        "over_full_scale_frames": over_full_scale_frames,
+        "over_full_scale_samples": over_full_scale_samples,
         "mean_ms": round(mean, 3),
         "p50_ms": round(percentile(durations, 0.5), 3),
         "p95_ms": round(percentile(durations, 0.95), 3),
@@ -124,6 +148,9 @@ def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0,
         "max_ms": round(max(durations), 3),
         "budget_ms": FRAME_MS,
         "over_budget_frames": sum(value > FRAME_MS for value in durations),
+        "longest_over_budget_run_frames": longest_missed_run,
+        "paced_schedule_late_frames": schedule_late_frames if paced else None,
+        "paced_max_schedule_lateness_ms": round(max_schedule_lateness_ms, 3) if paced else None,
         "throughput_realtime_multiple": round(FRAME_MS / mean, 3),
         "functional_pass": active > 0,
         "p95_within_budget": percentile(durations, 0.95) <= FRAME_MS,
