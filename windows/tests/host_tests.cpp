@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <juce_audio_utils/juce_audio_utils.h>
+#include "../src/WorkerProcess.h"
+#include "../src/SocketBackend.h"
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -12,6 +16,44 @@ juce::RangedAudioParameter* parameter(juce::AudioProcessor& processor, const juc
         if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(param))
             if (ranged->getParameterID() == id) return ranged;
     return nullptr;
+}
+
+void testManagedWorker() {
+    using namespace mrtwin;
+    using namespace std::chrono_literals;
+    // Explicit CI opt-in only: local build/test must never start a model worker.
+    if (juce::SystemStats::getEnvironmentVariable("MRT_TEST_MANAGED_WORKER", "") != "1") return;
+    WorkerProcess worker;
+    worker.start(WorkerProcess::echo);
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    while (worker.state() == WorkerProcess::State::starting && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(50ms);
+        worker.poll();
+    }
+    if (worker.state() != WorkerProcess::State::ready)
+        std::cerr << worker.status().toStdString() << " log: " << worker.logPath().toStdString() << '\n';
+    CHECK(worker.state() == WorkerProcess::State::ready);
+    CHECK(worker.port() > 0);
+    WorkerProcess second;
+    second.start(WorkerProcess::echo);
+    CHECK(second.state() == WorkerProcess::State::failed); // managed-worker lease
+    std::atomic<int> port{worker.port()};
+    SocketBackend socket(port);
+    SessionStop stop{};
+    socket.connect(stop);
+    FrameRequest req;
+    req.audio.fill(0.125f);
+    AudioFrame out{};
+    socket.process(req, out, stop);
+    CHECK(out == req.audio);
+    socket.disconnect();
+    worker.stop();
+    CHECK(!worker.running());
+    bool refused = false;
+    try { socket.connect(stop); } catch (const std::exception&) { refused = true; }
+    socket.disconnect();
+    CHECK(refused);
+    std::cout << "Managed echo process/job/lease test passed\n";
 }
 
 int main() {
@@ -64,5 +106,6 @@ int main() {
         CHECK(events.isEmpty());
     }
     processor->releaseResources();
+    testManagedWorker();
     std::cout << "JUCE host processor tests passed\n";
 }

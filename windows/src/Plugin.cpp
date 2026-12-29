@@ -2,25 +2,33 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "RealtimeBridge.h"
 #include "SocketBackend.h"
+#include "WorkerProcess.h"
 #include <atomic>
 #include <cmath>
 
 namespace mrtwin {
 class Editor;
 
-class Processor final : public juce::AudioProcessor, private juce::AsyncUpdater {
+class Processor final : public juce::AudioProcessor, private juce::AsyncUpdater, private juce::Timer {
+    // SocketBackend reads the endpoint only on its inference thread.
+    std::atomic<int> endpoint_{48329};
 public:
     Processor() : AudioProcessor(BusesProperties()
         .withInput("Input", juce::AudioChannelSet::stereo(), true)
         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-        bridge(std::make_unique<SocketBackend>()),
+        bridge(std::make_unique<SocketBackend>(endpoint_)),
         parameters(*this, nullptr, "MRTParameters", createParameters()) {
         temperatureParam = parameters.getRawParameterValue("temperature");
         topKParam = parameters.getRawParameterValue("topK");
         midiParam = parameters.getRawParameterValue("midi");
         gainParam = parameters.getRawParameterValue("gain");
     }
-    ~Processor() override { cancelPendingUpdate(); }
+    ~Processor() override {
+        stopTimer();
+        cancelPendingUpdate();
+        bridge.shutdown();
+        worker.stop();
+    }
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameters() {
         juce::AudioProcessorValueTreeState::ParameterLayout layout;
         layout.add(std::make_unique<juce::AudioParameterFloat>(
@@ -121,11 +129,49 @@ public:
         bridge.setPrebufferFrames(frames);
         setLatencySamples(bridge.nominalLatencySamples());
     }
+    // These methods are called only on the host message thread (editor/Timer).
+    void selectWorker(WorkerProcess::Profile p) {
+        if (worker.running() || p == selectedWorker) return;
+        bridge.setEnabled(false);
+        selectedWorker = p;
+        endpoint_ = p == WorkerProcess::external ? 48329 : 0;
+    }
+    void startWorker() {
+        if (selectedWorker == WorkerProcess::external || worker.running()) return;
+        bridge.setEnabled(false);
+        endpoint_ = 0;
+        worker.start(selectedWorker);
+        if (worker.running()) startTimerHz(5);
+    }
+    void stopWorker() {
+        bridge.setEnabled(false);
+        stopTimer();
+        worker.stop();
+        endpoint_ = selectedWorker == WorkerProcess::external ? 48329 : 0;
+    }
+    bool canConnect() const noexcept {
+        return selectedWorker == WorkerProcess::external
+            || worker.state() == WorkerProcess::State::ready;
+    }
+    WorkerProcess::Profile workerSelection() const noexcept { return selectedWorker; }
+    const WorkerProcess& managedWorker() const noexcept { return worker; }
+
     RealtimeBridge bridge;
     juce::AudioProcessorValueTreeState parameters;
     std::atomic<bool> offline{false};
 
 private:
+    void timerCallback() override {
+        worker.poll();
+        if (worker.state() == WorkerProcess::State::ready) endpoint_ = worker.port();
+        else if (!worker.running()) {
+            bridge.setEnabled(false);
+            endpoint_ = 0;
+            stopTimer();
+        }
+    }
+    WorkerProcess worker;
+    WorkerProcess::Profile selectedWorker = WorkerProcess::external;
     void handleAsyncUpdate() override { setLatencySamples(bridge.nominalLatencySamples()); }
     void applyRealtimeParameters() noexcept {
         bridge.setRealtimeControls(temperatureParam->load(), static_cast<int>(topKParam->load()),
@@ -149,11 +195,38 @@ private:
 class Editor final : public juce::AudioProcessorEditor, private juce::Timer {
 public:
     explicit Editor(Processor& p) : AudioProcessorEditor(p), processor(p) {
-        setSize(620, 470);
+        setSize(680, 552);
         title.setText("Magenta RealTime · Windows", juce::dontSendNotification);
         title.setFont(juce::Font(juce::FontOptions(22.0f)));
         title.setColour(juce::Label::textColourId, juce::Colours::white);
         addAndMakeVisible(title);
+        workerLabel.setText("Model / worker", juce::dontSendNotification);
+        addAndMakeVisible(workerLabel);
+        workerSelect.addItem("External worker (manual)", WorkerProcess::external);
+        workerSelect.addItem("Echo (audio test)", WorkerProcess::echo);
+        workerSelect.addItem("MRT2 Small — CUDA graph", WorkerProcess::mrt2Small);
+        workerSelect.addItem("MRT2 Base — CUDA graph", WorkerProcess::mrt2Base);
+        workerSelect.addItem("MRT3 BF16 — quality / slower", WorkerProcess::mrt3BF16);
+        workerSelect.addItem("MRT3 FP8 — reference decoder (experimental)", WorkerProcess::mrt3FP8);
+        workerSelect.addItem("MRT3 FP8 — native-batch (experimental)", WorkerProcess::mrt3NativeBatch);
+        workerSelect.setSelectedId(processor.workerSelection(), juce::dontSendNotification);
+        workerSelect.onChange = [this] {
+            processor.selectWorker(static_cast<WorkerProcess::Profile>(workerSelect.getSelectedId()));
+        };
+        addAndMakeVisible(workerSelect);
+        workerButton.setButtonText("Start worker");
+        workerButton.onClick = [this] {
+            if (processor.managedWorker().running()) processor.stopWorker();
+            else processor.startWorker();
+        };
+        addAndMakeVisible(workerButton);
+        workerStatus.setMinimumHorizontalScale(0.65f);
+        addAndMakeVisible(workerStatus);
+        copyLogPath.setButtonText("Copy log path");
+        copyLogPath.onClick = [this] {
+            juce::SystemClipboard::copyTextToClipboard(processor.managedWorker().logPath());
+        };
+        addAndMakeVisible(copyLogPath);
         promptLabel.setText("Style prompt", juce::dontSendNotification);
         addAndMakeVisible(promptLabel);
         addAndMakeVisible(prompt);
@@ -199,7 +272,10 @@ public:
         };
         prompt.onReturnKey = commitPrompt;
         applyPromptButton.onClick = commitPrompt;
-        connect.onClick = [this] { processor.bridge.setEnabled(!processor.bridge.isEnabled()); };
+        connect.onClick = [this] {
+            if (processor.bridge.isEnabled()) processor.bridge.setEnabled(false);
+            else if (processor.canConnect()) processor.bridge.setEnabled(true);
+        };
         startTimerHz(5);
         timerCallback();
     }
@@ -207,6 +283,16 @@ public:
     void resized() override {
         auto r = getLocalBounds().reduced(20);
         title.setBounds(r.removeFromTop(32));
+        r.removeFromTop(8);
+        auto modelRow = r.removeFromTop(30);
+        workerLabel.setBounds(modelRow.removeFromLeft(124));
+        workerButton.setBounds(modelRow.removeFromRight(118));
+        modelRow.removeFromRight(8);
+        workerSelect.setBounds(modelRow);
+        auto workerRow = r.removeFromTop(28);
+        copyLogPath.setBounds(workerRow.removeFromRight(118));
+        workerRow.removeFromRight(8);
+        workerStatus.setBounds(workerRow);
         r.removeFromTop(8);
         promptLabel.setBounds(r.removeFromTop(22));
         auto promptRow = r.removeFromTop(30);
@@ -245,7 +331,17 @@ private:
         auto& b = processor.bridge;
         connect.setButtonText(b.isEnabled() ? "Disconnect" : "Connect");
         connect.setEnabled(b.state() != RealtimeBridge::State::unsupportedRate
-                           && b.state() != RealtimeBridge::State::stopped && !processor.offline.load());
+                           && b.state() != RealtimeBridge::State::stopped && !processor.offline.load()
+                           && (b.isEnabled() || processor.canConnect()));
+        const auto& worker = processor.managedWorker();
+        const bool external = processor.workerSelection() == WorkerProcess::external;
+        workerSelect.setEnabled(!worker.running());
+        workerSelect.setSelectedId(processor.workerSelection(), juce::dontSendNotification);
+        workerButton.setEnabled(!external && (!processor.offline.load() || worker.running()));
+        workerButton.setButtonText(worker.running() ? "Stop worker" : "Start worker");
+        workerStatus.setText(external ? juce::String("External: localhost:48329") : worker.status(),
+                             juce::dontSendNotification);
+        copyLogPath.setEnabled(worker.logPath().isNotEmpty());
         status.setText(processor.offline.load() ? juce::String("Offline render unsupported; use real-time capture.")
                                                : juce::String(b.statusDetail()), juce::dontSendNotification);
         prebuffer.setEnabled(!b.isEnabled());
@@ -271,12 +367,12 @@ private:
             + " ms", juce::dontSendNotification);
     }
     Processor& processor;
-    juce::Label title, promptLabel, temperatureLabel, topKLabel, gainLabel, prebufferLabel, status, metrics, audioMetrics, loadMetrics, latencyMetrics;
-    juce::ComboBox prebuffer;
+    juce::Label title, workerLabel, workerStatus, promptLabel, temperatureLabel, topKLabel, gainLabel, prebufferLabel, status, metrics, audioMetrics, loadMetrics, latencyMetrics;
+    juce::ComboBox prebuffer, workerSelect;
     juce::TextEditor prompt;
     juce::Slider temperature, topK, gain;
     juce::ToggleButton midi;
-    juce::TextButton connect, applyPromptButton;
+    juce::TextButton connect, applyPromptButton, workerButton, copyLogPath;
     bool promptDirty = false;
     // Attachments are destroyed before their controls.
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> temperatureAttachment, topKAttachment, gainAttachment;

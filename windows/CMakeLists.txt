@@ -73,7 +73,7 @@ if(MRT_BUILD_HOST)
         COPY_PLUGIN_AFTER_BUILD FALSE
         VST3_CATEGORIES Fx
         FORMATS Standalone VST3)
-    target_sources(MRTWindows PRIVATE src/Plugin.cpp src/SocketBackend.cpp)
+    target_sources(MRTWindows PRIVATE src/Plugin.cpp src/SocketBackend.cpp src/WorkerProcess.cpp)
     # Replace JUCE's default AppData settings location with an explicit D: path.
     target_sources(MRTWindows_Standalone PRIVATE src/StandaloneApp.cpp)
     target_compile_definitions(MRTWindows_Standalone PRIVATE JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP=1)

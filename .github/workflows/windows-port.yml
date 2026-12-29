@@ -30,3 +30,27 @@ jobs:
         run: cmake --build build-windows --config Release --parallel 2
       - name: Run portable core tests
         run: ctest --test-dir build-windows -C Release --output-on-failure
+
+      - name: Managed worker echo lifecycle (D checkout only)
+        shell: pwsh
+        run: |
+          if ((Get-Item .).PSDrive.Name -ne 'D') {
+            Write-Host "Skipping managed worker lifecycle; D: checkout required."
+            exit 0
+          }
+          $env:MRT_DATA_ROOT = Join-Path (Get-Location).Path 'build-windows/managed-test-data'
+          $values = python -B windows/storage.py env | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Storage activation failed' }
+          foreach ($entry in $values.PSObject.Properties) {
+            [Environment]::SetEnvironmentVariable($entry.Name, [string]$entry.Value, 'Process')
+          }
+          python -B -m venv --without-pip windows/.venv
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the test venv' }
+          $env:MRT_WINDOWS_DIR = (Resolve-Path windows).Path
+          $env:MRT_PYTHON = (Resolve-Path windows/.venv/Scripts/python.exe).Path
+          $env:MRT_TEST_MANAGED_WORKER = '1'
+          ctest --test-dir build-windows -C Release -R '^mrt_host_tests$' --output-on-failure
+          if ($LASTEXITCODE -ne 0) {
+            Get-ChildItem (Join-Path $env:MRT_DATA_ROOT 'worker-logs') -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName }
+            exit 1
+          }

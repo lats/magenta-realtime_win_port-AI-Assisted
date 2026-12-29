@@ -872,9 +872,7 @@ graphs, sliced logits and fused depth QKV:
 Native-batch passed the 22-frame FP32 decoder/cache numerical parity
 test (max audio relative RMSE 0.00410). The combined FP8 path remains
 approximate; numerical checks do not establish perceptual equivalence.
-Both unpaced runs had 92 active measured frames out of 100. A sustained
-paced run is still required for the new decoder, followed by a live
-host test. Profiled timings are diagnostic, not the acceptance clock.
+Both unpaced runs had 92 active measured frames out of 100. See the sustained decoder comparison below; live host testing remains outstanding. Profiled timings are diagnostic, not the acceptance clock.
 
 First run the native-batch command above without profiling; in another
 activated PowerShell:
@@ -945,14 +943,91 @@ JUCE VST3 parameter IDs, editor attachments, and audio-block atomic
 snapshots. Existing saved state remains readable. Prompt changes are
 committed by Apply or Enter rather than embedding every keystroke;
 prompt embedding may still stall a live MRT2 session. The output
-prebuffer and text prompt are not automatable. Worker selection is
-still external, only one live client per worker is supported, and
-MIDI event timing is still frame-level, not host sample accurate.
+prebuffer and text prompt are not automatable. The GUI now supports
+managed worker selection as well as the external worker. Only one live
+client per worker is supported; MIDI event timing is still frame-level,
+not host sample accurate.
 
 Offline/faster-than-real-time render is explicitly unsupported: the
 processor disconnects and outputs silence if the DAW marks processing
 non-real-time. Capture/record in real time instead. Live VST3 host
 automation and PDC must be tested in the actual DAW.
+
+## Sustained MRT3 decoder comparison
+
+RTX 4060, 60 warm-up + 1500 paced measured frames, FP8 temporal-depth:
+
+| Mode actually used | Mean | p95 | p99 | >40 ms | Longest misses | Maximum schedule lateness |
+|---|---:|---:|---:|---:|---:|---:|
+| Reference decoder (earlier run) | 38.053 | 38.713 | 39.937 | 15 | not measured | not measured |
+| Native-batch eager, run A | 37.534 | 41.704 | 43.357 | 230 | 46 | 157.137 ms |
+| Native-batch eager, run B | 37.192 | 39.926 | 42.624 | 75 | 50 | 128.427 ms |
+
+The second native-batch run requested decoder CUDA graph capture, but
+the cache parity check rejected it (three of 30,720 elements outside
+the original tolerance); it actually used eager throughout. Do not
+interpret run B as a CUDA graph speedup or relax the graph gate to
+force acceptance. Both native-batch runs generated 1559 frames from
+1560 inputs, had eight inactive measured frames and 267 samples over
+full scale (peak about 2.602). The earlier reference decoder has the
+better sustained tail behavior, so it is the provisional FP8 live
+preset. Native-batch remains an explicit experimental choice.
+Multiple repeated / longer runs are required before making it default.
+
+For optional timing diagnosis, add a new D: CSV path to the paced
+smoke command. It records frame number, round-trip time, start and
+completion lateness, peak and activity; no PCM or per-frame disk
+writes. It refuses to overwrite an existing file.
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+$Timeline = Join-Path $MrtDataRoot ("mrt3-timing-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + ".csv")
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 7500 --warmup 60 --paced --timeline $Timeline
+```
+
+## Managed worker in standalone and VST3
+
+The editor has a model/worker selector, Start/Stop Worker, Connect,
+and a Copy Log Path action. External/manual mode remains the default
+and continues to use localhost:48329. Managed selection is session-only;
+opening a saved DAW project never launches Python automatically.
+
+1. Run `. .\windows\scripts\use-storage.ps1` in the host launch shell,
+   then launch the standalone or DAW from that shell. The script exposes
+   `MRT_WINDOWS_DIR` and `MRT_PYTHON` as process-scoped environment
+   variables; no global environment or registry changes.
+2. Stop manual CUDA workers before loading another model on an 8 GiB GPU.
+3. Choose managed Echo for the first audio test. Click Start Worker and
+   wait for Ready, then Connect. No GPU packages are needed for Echo, but
+   the D: venv must exist (setup-worker.ps1 creates it).
+4. Disconnect/Stop Worker, choose MRT2 Small, MRT2 Base or MRT3, and repeat.
+   MRT2 Base and MRT3 BF16 are functional but not real-time on the tested
+   RTX 4060. FP8 is explicitly approximate. The managed MRT3 presets
+   use the reference decoder by default; the experimental native-batch
+   preset remains separate. MRT3 managed presets attenuate the worker
+   output by 12 dB for initial listening. Manual benchmarks remain raw.
+5. Click Stop Worker to release the owned GPU process, or close the
+   processor/host; merely closing a VST editor does not stop its worker.
+
+Every managed worker uses a unique OS-selected loopback port, publishes
+a readiness JSON marker after model setup/listen, and sends stdout/stderr
+to `$env:MRT_DATA_ROOT\worker-logs\worker-*.log`. Python is launched
+directly, without a command shell, with its D: working directory and
+storage environment. The marker is matched to a live process in the
+owned Windows Job, including a potential Python venv redirector child.
+The job is killed on stop or host termination. A Windows session-wide
+lease prevents a second managed worker from competing for GPU memory.
+It does not automatically stop external/manual workers. Only explicit
+user action launches a worker. In a DAW that prohibits child job
+assignment, switch back to External and start Python separately.
+
+Managed workers are still local unauthenticated TCP services; ephemeral
+ports avoid collisions but are not authentication. Only one managed
+worker is allowed per Windows session and only one active client per
+worker; this is not production multi-instance GPU scheduling. The host
+requires a separate Connect after readiness; model startup need not be
+real-time. Startup failure / exit is visible in the editor and the log
+is retained on D:. No automatic restart or model download is attempted.
 
 ## Tests
 
@@ -966,6 +1041,11 @@ ctest --test-dir windows/build-core -C Release --output-on-failure
 & $Py -m unittest discover -s windows/tests -v
 ```
 
+The GPU-free Python managed-worker test exercises an OS-selected port,
+readiness marker, echo exchange and timeline metrics. Windows CI also
+opts into a D:-only test venv and checks native managed-job launch,
+ownership lease, socket echo and stop when the checkout is on D:.
+The default local CTest run never starts a worker automatically.
 The Windows host test also instantiates the JUCE processor without an
 audio device or worker, checks reported latency and parameter-state
 round trips, and confirms disconnected/offline processing is silent.
@@ -981,9 +1061,9 @@ The C++ portable tests and Python protocol tests passed on Linux, and the
 first GitHub Actions MSVC build (Standalone and VST3) and core tests passed.
 Windows CUDA inference (MRT2 Small/Base and MRT3), sustained MRT2
 Small and a prior paced FP8 MRT3 configuration are validated on the RTX 4060.
-The new native-batch configuration passes the short timing test; paced
-qualification, actual Windows DAW loading, real-time Base and end-to-end
-audio latency remain to be validated.
+The native-batch decoder passes the short timing test, but sustained
+RTX 4060 measurements showed bursty deadline misses. Actual Windows DAW
+loading, real-time Base and end-to-end audio latency remain to be validated.
 
 ## Remaining steps toward full function
 
@@ -994,9 +1074,10 @@ audio latency remain to be validated.
 3. Verify the implemented rate conversion, nominal PDC and live automation
    across Windows devices and DAWs. Add sample-accurate transport behavior,
    measured/model-specific latency and deadline-aligned underrun recovery.
-4. Replace prototype loopback transport with a supervised local service
-   (named pipe/shared memory or authenticated per-session transport), including
-   crash recovery, cancellation, model selector, and multi-instance policy.
+4. Validate supervised worker selection and cleanup in real Windows
+   hosts. Replace unauthenticated loopback transport with authenticated
+   per-session transport, add automatic recovery and a proper
+   multi-instance/GPU sharing policy.
 5. Extend parameter automation and add full conditioning (drums, style audio, CFG, roles,
    mirror/other MRT3 controls), MIDI timing, a dedicated instrument target if
    needed, model/resource management and installers. Existing upstream examples

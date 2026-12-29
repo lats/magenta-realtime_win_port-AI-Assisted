@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise a running MRT worker without a DAW, saving no generated audio."""
 import argparse
+import csv
+import os
+from pathlib import Path
 import json
 import math
 import socket
@@ -59,7 +62,7 @@ def input_frame(expected):
     return bytes(worker.FRAME_BYTES)
 
 
-def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0, paced=False):
+def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0, paced=False, timeline=None):
     if frames < 1 or warmup < 0 or timeout <= 0 or not math.isfinite(timeout):
         raise ValueError("Invalid frame count, warm-up or timeout")
     if len(prompt.encode("utf-8")) > 4096:
@@ -91,6 +94,8 @@ def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0,
                 delay = target - time.perf_counter()
                 if delay > 0:
                     time.sleep(delay)
+            start_late_ms = (max(0.0, (time.perf_counter() - target) * 1000)
+                             if timeline is not None and paced and i >= warmup else None)
             model, result, duration = exchange(sock, i + 1, prompt, pcm)
             if paced and i >= warmup:
                 lateness_ms = max(0.0, (time.perf_counter() - target) * 1000 - FRAME_MS)
@@ -111,6 +116,15 @@ def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0,
                 first_active = i + 1
             if i >= warmup:
                 durations.append(duration)
+                if timeline is not None:
+                    timeline.append({
+                        "frame": i - warmup + 1,
+                        "roundtrip_ms": round(duration, 3),
+                        "start_lateness_ms": round(start_late_ms, 3) if start_late_ms is not None else "",
+                        "completion_lateness_ms": round(lateness_ms, 3) if paced else "",
+                        "peak": round(frame_peak, 8),
+                        "active": int(frame_peak > ACTIVE_PEAK),
+                    })
                 peak = max(peak, frame_peak)
                 if frame_peak > ACTIVE_PEAK:
                     active += 1
@@ -165,10 +179,29 @@ def main():
     parser.add_argument("--prompt", default="", help="Optional style text; needs MusicCoCa resources")
     parser.add_argument("--timeout", type=float, default=15.0, help="Seconds per socket operation")
     parser.add_argument("--paced", action="store_true", help="Clock measured requests at 25 Hz")
+    parser.add_argument("--port", type=int, default=worker.PORT, help="Worker loopback port")
+    parser.add_argument("--timeline", type=Path, help="Optional new CSV of per-frame timing/peak data (no PCM)")
     args = parser.parse_args()
     try:
-        report = benchmark((worker.HOST, worker.PORT), args.expect_model,
-                           args.frames, args.warmup, args.prompt, args.timeout, args.paced)
+        if not 1 <= args.port <= 65535:
+            raise ValueError("Port must be between 1 and 65535")
+        path = args.timeline
+        timeline = [] if path is not None else None
+        if path is not None:
+            if os.name == "nt":
+                from storage import d_path
+                path = d_path(path)
+            if path.suffix.lower() != ".csv" or not path.parent.is_dir() or path.exists():
+                raise ValueError("Timeline must be a new .csv file in an existing project directory")
+        report = benchmark((worker.HOST, args.port), args.expect_model,
+                           args.frames, args.warmup, args.prompt, args.timeout, args.paced, timeline)
+        if path is not None:
+            # Write after timing is complete; no file I/O inside the frame loop.
+            with path.open("x", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=[
+                    "frame", "roundtrip_ms", "start_lateness_ms", "completion_lateness_ms", "peak", "active"])
+                writer.writeheader()
+                writer.writerows(timeline)
     except (OSError, EOFError, ValueError, RuntimeError, struct.error) as exc:
         print(f"Smoke test failed: {exc}", file=sys.stderr)
         return 1

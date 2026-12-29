@@ -544,6 +544,10 @@ def serve_connection(sock, backend):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=("echo", "mrt2_small", "mrt2_base", "mrt3"), default="echo")
+    parser.add_argument("--port", type=int, default=PORT,
+                        help="Loopback port; 0 asks the OS to select an unused port")
+    parser.add_argument("--ready-file", type=Path,
+                        help="Write new JSON readiness marker after listening (managed host)")
     parser.add_argument("--torch-repo", type=Path, default=Path(__file__).parent / ".deps" / "torch")
     parser.add_argument("--assets-root", type=Path)
     parser.add_argument("--model-dir", type=Path, help="Directory containing converted MRT3 weights")
@@ -577,6 +581,10 @@ def main():
     parser.add_argument("--profile", action="store_true",
                         help="Print synchronized MRT2 streaming or MRT3 stage timings at session end")
     args = parser.parse_args()
+    if not 0 <= args.port <= 65535:
+        parser.error("--port must be between 0 and 65535")
+    if args.ready_file is not None and args.port != 0:
+        parser.error("--ready-file requires --port 0 for an isolated managed worker")
     if not math.isfinite(args.mrt3_output_trim_db) or not -60 <= args.mrt3_output_trim_db <= 0:
         parser.error("--mrt3-output-trim-db must be finite and between -60 and 0")
     if (args.mrt3_decoder_opt != "reference" or args.mrt3_output_trim_db != 0) and args.model != "mrt3":
@@ -589,11 +597,16 @@ def main():
         parser.error("--mrt3-logit-mode sliced requires --model mrt3")
     if "graph" in (args.mrt3_encoder_mode, args.mrt3_decoder_mode, args.mrt3_token_mode) and (args.model != "mrt3" or args.eager):
         parser.error("MRT3 encoder/decoder/token graph modes require --model mrt3 without --eager")
-    if os.name == "nt" and args.model != "echo":
+    if os.name == "nt" and (args.model != "echo" or args.ready_file is not None):
         # Protect direct worker launches too, not only the PowerShell setup.
         from storage import configure_storage, d_path
         try:
             root, _ = configure_storage()
+            if args.ready_file is not None:
+                args.ready_file = d_path(args.ready_file)
+                session_dir = d_path(root / "worker-logs")
+                if args.ready_file.parent != session_dir or args.ready_file.suffix != ".json":
+                    raise ValueError("Managed readiness file must be a JSON file inside D: worker-logs")
             if args.model.startswith("mrt2_") and args.assets_root is None:
                 args.assets_root = root / "assets"
             if args.model == "mrt3" and all(
@@ -617,10 +630,18 @@ def main():
         parser.error("--profile requires MRT2 streaming/graph or MRT3 mode")
     backend = Echo() if args.model == "echo" else MRT3(args) if args.model == "mrt3" else MRT2(args)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind((HOST, PORT))
+        listener.bind((HOST, args.port))
         listener.listen(1)
         listener.settimeout(SOCKET_POLL_INTERVAL)
-        print(f"{backend.name}: listening on {HOST}:{PORT} (one client at a time)", flush=True)
+        actual_port = listener.getsockname()[1]
+        print(f"{backend.name}: listening on {HOST}:{actual_port} (one client at a time)", flush=True)
+        if args.ready_file is not None:
+            # Exclusive creation: the host assigns a unique path and verifies PID.
+            # A reader seeing a partially written JSON document retries on its next poll.
+            with args.ready_file.open("x", encoding="utf-8") as marker:
+                json.dump({"pid": os.getpid(), "port": actual_port,
+                           "model": args.model, "actual_model": backend.name}, marker)
+                marker.flush()
         while True:
             try:
                 conn, addr = listener.accept()

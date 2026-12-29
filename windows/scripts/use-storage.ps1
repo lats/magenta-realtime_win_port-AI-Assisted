@@ -13,4 +13,7 @@ $MRT3Assets = Join-Path $MrtDataRoot 'mrt3'
 $MRT3 = $MRT3Assets
 $Style = Join-Path $MrtDataRoot 'musiccoca'
 $Py = Join-Path (Split-Path -Parent $PSScriptRoot) '.venv\Scripts\python.exe'
+# Inherited by the standalone and any DAW launched from this shell.
+$env:MRT_WINDOWS_DIR = Split-Path -Parent $PSScriptRoot
+$env:MRT_PYTHON = $Py
 Write-Host "Magenta project storage: $MrtDataRoot"

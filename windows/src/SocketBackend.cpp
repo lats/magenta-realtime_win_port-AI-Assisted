@@ -36,9 +36,11 @@ void transfer(juce::StreamingSocket& socket, void* bytes, size_t size,
 void SocketBackend::connect(SessionStop stop) {
     disconnect();
     if (stop.stop_requested()) throw std::runtime_error("Worker stopped.");
+    const auto port = port_.load();
+    if (port < 1 || port > 65535) throw std::runtime_error("Start the selected managed worker first.");
     socket_ = std::make_unique<juce::StreamingSocket>();
-    if (!socket_->connect("127.0.0.1", 48329, 500))
-        throw std::runtime_error("Start worker.py on localhost:48329, then reconnect.");
+    if (!socket_->connect("127.0.0.1", port, 500))
+        throw std::runtime_error("No worker listening on localhost:" + std::to_string(port));
     seq_ = 0;
     detail_ = "Connected";
 }
