@@ -705,6 +705,66 @@ restart with `--mrt3-fp8-mode temporal-ffn` or `--mrt3-fp8-mode bf16`.
 No extra packages, downloads, or files on C: are needed. Run the
 normal benchmark first, then repeat with `--profile`.
 
+Confirmed on RTX 4060 with `temporal`: 160 converted matrices,
+2,606.0 MiB allocated immediately after conversion (vs 4,637.8 MiB
+at model load), 2,749.1 MiB at session end (vs 4,778.8 MiB in the
+optimized BF16 session). Startup peak was still 4,946.3 MiB.
+Numerical checks passed: mean projection relative RMSE 0.038255,
+mean temporal feature RMSE 0.036044, mean selected codebook logit
+RMSE 0.010274, and 33/48 same-seed tokens matched. Output peak
+changed from 0.92363667 to 0.60265726; audio equivalence is unproven.
+Unprofiled 100-frame test: 39.613 ms mean, 41.293 ms p95,
+43.445 ms p99, 23 missed deadlines and 1.010x throughput. This
+meets the average 40 ms budget but not sustained deadline compliance.
+Synchronized Depthformer timing declined from 36.650 to 29.539 ms.
+The synchronized streaming decoder was still 10.745 ms mean.
+
+### Experimental FP8 depth stack extensions
+
+Two additional modes retain the validated temporal FP8 conversion and
+extend it to the six depth layers:
+
+- `temporal-depth-ffn`: FP8 for 12 depth FFN matrices (172 matrices
+  total); depth attention remains BF16, and the separate opt-in BF16
+  fused QKV implementation continues working.
+- `temporal-depth`: FP8 for all 36 depth attention and FFN matrices
+  (196 original matrices, 184 packed kernels total). Each depth
+  block's Q/K/V weights are packed together as one FP8 GEMM with a
+  common scalar weight scale; each projection is checked individually.
+  Its parameter views share the packed storage. The mode automatically
+  uses fused FP8 QKV instead of the BF16 fused QKV implementation.
+  The output projection and FFN are also FP8. Depth norms, embeddings,
+  adapter, soft-cap logits, sampling and KV caches remain unchanged.
+
+The startup report now includes per-codebook error summaries in
+addition to the existing four-frame teacher-forced comparison, and
+separate temporal/depth projection counts. The whole-frame numerical
+gate is unchanged; token agreement is diagnostic, not an exact
+requirement. No checkpoint is modified. Both modes are experimental;
+neither has undergone Windows CUDA validation yet.
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\worker.py --model mrt3 --mrt3-fp8-mode temporal-depth --mrt3-encoder-mode graph --mrt3-token-mode graph --mrt3-logit-mode sliced --mrt3-qkv-mode fused
+# Second PowerShell:
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 100 --warmup 60
+```
+
+Full mode should report `"qkv_mode": "fused-fp8"` and 196 original
+matrices. If numerical validation fails, or timing/quality is worse,
+try `--mrt3-fp8-mode temporal-depth-ffn` with the same other options.
+Keep `temporal` as the validated baseline. Compare both ordinary
+throughput and synchronized timings; the preceding synthetic
+benchmark estimated only 0.841 ms of depth projection savings, so
+a meaningful end-to-end improvement is not guaranteed. If a mode
+meets the p95 budget and sounds acceptable, repeat a paced 1,500-frame
+test to assess sustained deadline compliance:
+
+```powershell
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 1500 --warmup 60 --paced
+```
+
 ## Tests
 
 Portable core with no JUCE or inference dependency:

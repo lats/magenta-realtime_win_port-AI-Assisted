@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Experimental native FP8 conditioning/temporal projection inference.
+"""Experimental native FP8 MRT3 transformer projection inference.
 
-Only the pinned MRT3 encoder/temporal transformer blocks are changed.
-The audio encoder/decoder, cache tensors, depth stack and logits retain
-their original precision. The inference instance replaces BF16 weight
-storage incrementally; checkpoint files are never modified or exported.
+Conditioning/temporal and optional depth projections use native FP8;
+the audio codec, KV caches, norms, embeddings and logits stay in their
+original precision. The inference instance replaces BF16 weight storage
+incrementally; checkpoint files are never modified or exported.
 """
 import json
 import math
@@ -168,6 +168,115 @@ class FP8Attention:
         return self.kernels["o"].project(ctx.reshape(b * t, -1))
 
 
+class FP8PackedDepthQKV(FP8Kernel):
+    """One packed FP8 GEMM for the three pinned depth self-attention heads.
+
+    The Q, K and V parameter views share one column-major FP8 allocation.
+    Their weight scale is shared, so validate each projection independently
+    before discarding the original BF16 tensors.
+    """
+    names = ("q", "k", "v")
+
+    def __init__(self, torch, attn):
+        self.torch = torch
+        params = [getattr(attn, name) for name in self.names]
+        shape = tuple(params[0].shape)
+        device = params[0].device
+        if (len(shape) != 3 or shape[1:] != (attn.heads, attn.head_dim)
+                or shape[0] != attn.heads * attn.head_dim
+                or any(tuple(p.shape) != shape or p.dtype != torch.bfloat16
+                       or p.device != device or p.device.type != "cuda" for p in params)):
+            raise ValueError("Unexpected pinned BF16 depth Q/K/V parameter layout")
+        self.k, self.part = shape[0], shape[1] * shape[2]
+        self.n = 3 * self.part
+        if self.k % 16 or self.part % 16:
+            raise ValueError("Unaligned FP8 depth Q/K/V projections")
+        raw = [p.reshape(self.k, self.part) for p in params]
+        # Form N x K contiguous directly. Each contiguous row block is one
+        # original projection transposed, so the packed K x N result has
+        # column-major layout required by native Ada FP8.
+        joined = torch.cat([m.t() for m in raw], dim=0).contiguous()
+        packed, self.scale = fp8_quantize(torch, joined)
+        self.weight = packed.t()
+        self.weight_elements = sum(p.numel() for p in params)
+        rng = torch.Generator(device=device).manual_seed(1729)
+        probe = torch.randn(2, self.k, device=device, dtype=torch.bfloat16, generator=rng)
+        actual = self.project(probe)
+        self.component_metrics = []
+        for i, (name, matrix) in enumerate(zip(self.names, raw)):
+            selected = actual[:, i * self.part:(i + 1) * self.part]
+            metrics = compare_tensors(torch, probe @ matrix, selected)
+            if not passes_comparison([metrics], PROJECTION_MAX_RMSE, PROJECTION_MIN_COSINE):
+                raise RuntimeError(f"FP8 packed depth QKV {name} failed numerical check: "
+                                   f"relative RMSE={metrics[0]:.4f}, cosine={metrics[1]:.4f}")
+            self.component_metrics.append(metrics)
+        for i, name in enumerate(self.names):
+            interval = self.weight[:, i * self.part:(i + 1) * self.part]
+            stored = interval.reshape(shape)
+            if stored.data_ptr() != interval.data_ptr():
+                raise RuntimeError("FP8 depth QKV parameter reshape did not share storage")
+            setattr(attn, name, torch.nn.Parameter(stored, requires_grad=False))
+
+    def project_parts(self, value):
+        b, t, d = value.shape
+        return self.project(value.reshape(b * t, d)).reshape(
+            b, t, 3, self.part).unbind(dim=2)
+
+
+class FP8DepthAttention:
+    """Scoped Q->K->V dispatch without references to BF16 weights."""
+    def __init__(self, torch, attn):
+        self.attn = attn
+        self.qkv = FP8PackedDepthQKV(torch, attn)
+        self.output = FP8Kernel(torch, attn, "o", transpose=True)
+        self.kernels = (self.qkv, self.output)
+        self.end_scope()
+
+    def clear(self):
+        self.pending_value = None
+        self.pending_parts = None
+        self.next_part = None
+
+    def begin_scope(self):
+        self.clear()
+        self.active = True
+
+    def end_scope(self):
+        self.clear()
+        self.active = False
+
+    def proj(self, h, w):
+        if w is self.attn.q:
+            index = 0
+            self.clear()
+        elif w is self.attn.k:
+            index = 1
+        elif w is self.attn.v:
+            index = 2
+        else:
+            raise ValueError("Unexpected FP8 depth Q/K/V parameter")
+        if (self.active and h is self.pending_value and self.next_part == index
+                and self.pending_parts is not None):
+            parts = self.pending_parts
+        else:
+            parts = self.qkv.project_parts(h)
+        if self.active and index != 2:
+            self.pending_value, self.pending_parts = h, parts
+            self.next_part = index + 1
+        else:
+            self.clear()
+        return parts[index].reshape(*h.shape[:2], self.attn.heads, self.attn.head_dim)
+
+    def out(self, ctx):
+        b, t = ctx.shape[:2]
+        return self.output.project(ctx.reshape(b * t, -1))
+
+
+def kernel_metrics(kernels):
+    return [metric for k in kernels
+            for metric in (k.component_metrics if hasattr(k, "component_metrics") else [k.metrics])]
+
+
 def relevant_logits(torch, cfg, logits):
     return torch.stack([
         logits[:, qi, cfg.num_reserved_tokens + qi * cfg.codebook_size:
@@ -213,7 +322,7 @@ def collect_reference(torch, model, build_conditioning, count=4):
 def validate_model(torch, model, probes):
     device, dtype, cfg = model.embedding.device, model.embedding.dtype, model.cfg
     state = model.init_state(2, device, dtype)
-    temporal_metrics, logit_metrics = [], []
+    temporal_metrics, logit_metrics, codebook_metrics = [], [], []
     agreement, token_count = 0, 0
     for cond, temp, top_k, alpha, guidance, seed, ref_frame, ref_temporal, ref_logits in probes:
         # Teacher force identical tokens so differing codebook samples do not
@@ -226,7 +335,12 @@ def validate_model(torch, model, probes):
         if not torch.equal(frame, ref_frame):
             raise RuntimeError("FP8 teacher-forced reference tokens were not preserved")
         temporal_metrics.append(compare_tensors(torch, ref_temporal, temporal))
-        logit_metrics.append(compare_tensors(torch, ref_logits, relevant_logits(torch, cfg, logits)))
+        selected = relevant_logits(torch, cfg, logits)
+        logit_metrics.append(compare_tensors(torch, ref_logits, selected))
+        # Report individual codebook discrepancies too; the original
+        # whole-frame gate remains unchanged for comparison with temporal.
+        for qi in range(cfg.num_codebooks):
+            codebook_metrics.append(compare_tensors(torch, ref_logits[:, qi], selected[:, qi]))
         # Independent sample from the same conditioning/history and original
         # seed. The mirror row is duplicated, so count only the actual row.
         sample_rng = torch.Generator(device=device).manual_seed(seed)
@@ -241,6 +355,7 @@ def validate_model(torch, model, probes):
         "comparison": "sequential teacher-forced BF16/FP8 history; independent paired samples",
         "temporal_features": summarize(temporal_metrics),
         "selected_codebook_logits": summarize(logit_metrics),
+        "individual_codebook_logits": summarize(codebook_metrics),
         "same_seed_matching_tokens": agreement,
         "same_seed_total_tokens": token_count,
         "same_seed_token_agreement": round(agreement / token_count, 4),
@@ -251,17 +366,20 @@ def validate_model(torch, model, probes):
 
 class MRT3FP8:
     def __init__(self, torch, model, build_conditioning, mode):
-        if mode not in ("temporal", "temporal-ffn"):
+        if mode not in ("temporal", "temporal-ffn", "temporal-depth-ffn", "temporal-depth"):
             raise ValueError("Unsupported MRT3 FP8 mode")
         self.torch, self.model, self.mode = torch, model, mode
         self.attentions, self.kernels = [], []
+        self.depth_attentions, self.depth_kernels = [], []
+        self.depth_qkv_fused = mode == "temporal-depth"
         self.original_temporal = model.temporal_step
+        self.original_depth = model.depth_logits_step
         with torch.no_grad():
             probes = collect_reference(torch, model, build_conditioning)
             # Install before graph capture. On any error the worker refuses
             # to start with a partially converted model; restart in BF16.
             for layer in (*model.encoder_layers, *model.temporal_layers):
-                if mode == "temporal":
+                if mode != "temporal-ffn":
                     for attn in (layer.self_attention, layer.cross_attention):
                         if attn is not None:
                             opt = FP8Attention(torch, attn)
@@ -274,14 +392,40 @@ class MRT3FP8:
                     self.kernels.append(opt.kernel)
             if self.attentions:
                 model.temporal_step = self.temporal_step
+            if mode in ("temporal-depth-ffn", "temporal-depth"):
+                if len(model.depth_layers) != model.cfg.depth_layers:
+                    raise ValueError("Unexpected pinned MRT3 depth layer count")
+                for layer in model.depth_layers:
+                    if self.depth_qkv_fused:
+                        if layer.cross_attention is not None:
+                            raise ValueError("Unexpected MRT3 depth cross-attention")
+                        opt = FP8DepthAttention(torch, layer.self_attention)
+                        layer.self_attention.proj = opt.proj
+                        layer.self_attention.out = opt.out
+                        self.depth_attentions.append(opt)
+                        self.depth_kernels.extend(opt.kernels)
+                    for dense in (layer.ffn.ffn_layer1, layer.ffn.ffn_layer2):
+                        opt = FP8Dense(torch, dense)
+                        dense.forward = opt.forward
+                        self.depth_kernels.append(opt.kernel)
+                if self.depth_attentions:
+                    model.depth_logits_step = self.depth_step
+            kernels = self.kernels + self.depth_kernels
+            metrics = kernel_metrics(kernels)
             self.report = {
                 "mode": mode,
-                "quantized_projections": len(self.kernels),
-                "bf16_weight_storage_replaced_mib": round(sum(k.weight_elements * 2 for k in self.kernels) / 2**20, 1),
-                "fp8_weight_storage_mib": round(sum(k.weight_elements for k in self.kernels) / 2**20, 1),
-                "projection_accuracy": summarize([k.metrics for k in self.kernels]),
+                "quantized_projections": len(metrics),
+                "packed_kernels": len(kernels),
+                "temporal_quantized_projections": len(kernel_metrics(self.kernels)),
+                "depth_quantized_projections": len(kernel_metrics(self.depth_kernels)),
+                "depth_qkv_fused_fp8": self.depth_qkv_fused,
+                "bf16_weight_storage_replaced_mib": round(sum(k.weight_elements * 2 for k in kernels) / 2**20, 1),
+                "fp8_weight_storage_mib": round(sum(k.weight_elements for k in kernels) / 2**20, 1),
+                "projection_accuracy": summarize(metrics),
                 **validate_model(torch, model, probes),
             }
+            if self.depth_kernels:
+                self.report["depth_projection_accuracy"] = summarize(kernel_metrics(self.depth_kernels))
             print(json.dumps({"phase": "MRT3 FP8 startup comparison", **self.report}, indent=2),
                   flush=True)
             if not self.report["numerical_gate_pass"]:
@@ -294,4 +438,16 @@ class MRT3FP8:
             return self.original_temporal(cond, state, dad_alpha)
         finally:
             for attention in self.attentions:
+                attention.end_scope()
+
+
+    def depth_step(self, hidden, cache, index, rope):
+        # Clear even on failure, and before the next autoregressive codebook
+        # step. Captured GEMMs own their inputs; graph replay uses no Python cache.
+        try:
+            for attention in self.depth_attentions:
+                attention.begin_scope()
+            return self.original_depth(hidden, cache, index, rope)
+        finally:
+            for attention in self.depth_attentions:
                 attention.end_scope()

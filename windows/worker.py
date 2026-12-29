@@ -276,14 +276,18 @@ class MRT3(TorchAdapter):
             try:
                 self.fp8 = MRT3FP8(self.torch, models[0], build_conditioning, args.mrt3_fp8_mode)
             except Exception as exc:
-                raise RuntimeError("MRT3 FP8 setup failed; restart with --mrt3-fp8-mode bf16 "
-                                   "or try temporal-ffn. No checkpoint was modified.") from exc
+                raise RuntimeError("MRT3 FP8 setup failed; restart with a narrower mode "
+                                   "(temporal-depth-ffn, temporal, temporal-ffn, or bf16). "
+                                   "No checkpoint was modified.") from exc
             gc.collect()
             self.torch.cuda.synchronize()
             self.torch.cuda.empty_cache()
             self.report_cuda_memory("MRT3 FP8 weights ready")
         self.qkv_fusion = None
-        if args.mrt3_qkv_mode == "fused":
+        self.fp8_depth_qkv = self.fp8 is not None and self.fp8.depth_qkv_fused
+        if self.fp8_depth_qkv:
+            print("MRT3 full FP8 depth mode uses its own fused FP8 Q/K/V projections.", flush=True)
+        elif args.mrt3_qkv_mode == "fused":
             from mrt3_qkv import MRT3FusedQKV
             print("Preparing MRT3 fused BF16 depth Q/K/V projections and checking token parity...", flush=True)
             try:
@@ -341,7 +345,9 @@ class MRT3(TorchAdapter):
                 self.name = "MRT3 (eager fallback)"
         if self.fp8 is not None:
             self.name = self.name.removesuffix(")") + f" + FP8 {self.fp8.mode})"
-        if self.qkv_fusion is not None:
+        if self.fp8_depth_qkv:
+            self.name = self.name.removesuffix(")") + " + fused FP8 depth QKV)"
+        elif self.qkv_fusion is not None:
             self.name = self.name.removesuffix(")") + " + fused depth QKV)"
         if self.logit_slice is not None:
             self.name = self.name.removesuffix(")") + " + sliced logits)"
@@ -428,7 +434,8 @@ class MRT3(TorchAdapter):
             "input_frames": self.engine.frames_in,
             "generated_frames": self.engine.frames_generated,
             "logit_mode": "sliced" if self.logit_slice is not None else "full",
-            "qkv_mode": "fused" if self.qkv_fusion is not None else "separate",
+            "qkv_mode": ("fused-fp8" if self.fp8_depth_qkv else
+                         "fused" if self.qkv_fusion is not None else "separate"),
             "fp8_mode": self.fp8.mode if self.fp8 is not None else "bf16",
             "encoder_mode": "CUDA graph" if self.encoder_graph else "eager",
             "encoder_eager_frames": (self.encoder_graph.eager_frames if self.encoder_graph
@@ -525,8 +532,10 @@ def main():
                         help="Original MRT3 decoder (default) or experimental stateful CUDA graph")
     parser.add_argument("--mrt3-token-mode", choices=("eager", "graph"), default="eager",
                         help="Original token ops or experimental exact RVQ/embedding CUDA graphs")
-    parser.add_argument("--mrt3-fp8-mode", choices=("bf16", "temporal", "temporal-ffn"), default="bf16",
-                        help="Original BF16 or experimental FP8 conditioning/temporal projections")
+    parser.add_argument("--mrt3-fp8-mode",
+                        choices=("bf16", "temporal", "temporal-ffn", "temporal-depth-ffn", "temporal-depth"),
+                        default="bf16", help="Experimental FP8 temporal and optional depth projections; "
+                        "temporal-depth includes fused FP8 depth QKV")
     parser.add_argument("--mrt3-qkv-mode", choices=("separate", "fused"), default="separate",
                         help="Original depth Q/K/V projections or experimental packed BF16 depth QKV")
     parser.add_argument("--mrt3-logit-mode", choices=("full", "sliced"), default="full",
