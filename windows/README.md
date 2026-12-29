@@ -397,6 +397,41 @@ is not an isolated quantizer measurement. Use unprofiled smoke results
 for actual throughput and stage timings to choose optimizations.
 CUDA synchronization is deliberately opt-in.
 
+### Experimental MRT3 encoder CUDA graph
+
+The pinned encoder reprocesses the rolling 12-frame (480 ms) input
+window every 40 ms. The experimental mode captures the fixed-shape
+feature extractor as a second CUDA graph after warming its kernels.
+The reverse-causal STFT arithmetic is unchanged; its Hann window and
+gather indices are allocated once on CUDA outside capture instead of
+copying the NumPy window during capture. The upstream convolutional
+encoder, precision, RVQ, Depthformer, and streaming decoder are retained.
+The first ten encoder calls still use the ordinary growing windows, and
+the graph starts on input frame 12. No zero-padding of the rolling
+history, model quantization or new packages are introduced.
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\worker.py --model mrt3 --mrt3-encoder-mode graph
+# In a separate terminal:
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 100 --warmup 60
+```
+
+Startup compares floating-point encoder features and checks exact
+penultimate-frame RVQ tokens on three changing synthetic test inputs.
+If parity or capture fails and CUDA is still usable, the original encoder
+is retained; otherwise restart with `--mrt3-encoder-mode eager`.
+The smoke test's model field must say `MRT3 (CUDA graph + encoder graph)`
+for the optimized path. With 160 input frames, expect 10 eager encoder
+calls and 149 encoder graph replays; the first input produces no
+encoder call. VRAM use can increase due to the private graph pool.
+Record the unprofiled latency and memory first; optionally repeat with
+`--profile` to compare the encoder stage (previous mean 9.150 ms).
+This optimization is opt-in and must be validated on Windows/CUDA.
+It does not eliminate the repeated convolutional work or guarantee the
+40 ms overall target. Reconnection preserves the original eager prefix.
+
 ## Tests
 
 Portable core with no JUCE or inference dependency:

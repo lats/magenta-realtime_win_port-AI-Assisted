@@ -286,6 +286,29 @@ class MRT3(TorchAdapter):
                 self.engine = A2AEngine(*models, use_graph=False)
                 self.engine.capture()
                 self.name = "MRT3 (eager fallback)"
+        self.encoder_graph = None
+        if args.mrt3_encoder_mode == "graph" and self.engine.graph is not None:
+            from magenta_rt.torch import spectrostream_encoder
+            from magenta_rt.torch.mrt3_engine import ENCODER_WINDOW
+            from mrt3_encoder_graph import MRT3EncoderGraph, EncoderGraphDispatch
+            print("Capturing fixed-window MRT3 encoder graph and checking feature/RVQ parity...", flush=True)
+            try:
+                graph = MRT3EncoderGraph(self.engine, self.torch, spectrostream_encoder,
+                                         FRAME_SAMPLES, ENCODER_WINDOW)
+                self.encoder_graph = EncoderGraphDispatch(self.engine.enc.forward_features, graph)
+            except Exception as exc:
+                print(f"MRT3 encoder graph unavailable: {exc}. Trying original encoder.", flush=True)
+            if self.encoder_graph is not None:
+                self.engine.enc.forward_features = self.encoder_graph
+                self.name = "MRT3 (CUDA graph + encoder graph)"
+                print("MRT3 encoder graph ready; replay begins with the full 12-frame input window.", flush=True)
+            else:
+                try:
+                    gc.collect()
+                    self.torch.cuda.synchronize()
+                    self.torch.cuda.empty_cache()
+                except Exception as exc:
+                    raise RuntimeError("CUDA capture failed; restart with --mrt3-encoder-mode eager") from exc
         self.profile = None
         if args.profile:
             from mrt3_profile import MRT3Profile
@@ -298,6 +321,10 @@ class MRT3(TorchAdapter):
             "mode": self.name,
             "input_frames": self.engine.frames_in,
             "generated_frames": self.engine.frames_generated,
+            "encoder_mode": "CUDA graph" if self.encoder_graph else "eager",
+            "encoder_eager_frames": (self.encoder_graph.eager_frames if self.encoder_graph
+                                     else self.engine.frames_generated),
+            "encoder_graph_frames": self.encoder_graph.graph_frames if self.encoder_graph else 0,
         }, indent=2), flush=True)
         if self.profile and self.profile.frames > self.profile.warmup:
             print(json.dumps(self.profile.report(), indent=2), flush=True)
@@ -307,6 +334,8 @@ class MRT3(TorchAdapter):
         self.engine.reset()
         self.engine.set_controls(seed=self.args.seed)
         self.last_controls = None
+        if self.encoder_graph:
+            self.encoder_graph.reset()
         if self.profile:
             self.profile.reset()
 
@@ -368,6 +397,8 @@ def main():
     parser.add_argument("--musiccoca-dir", type=Path)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--eager", action="store_true", help="Disable MRT3 CUDA graph capture")
+    parser.add_argument("--mrt3-encoder-mode", choices=("eager", "graph"), default="eager",
+                        help="Original MRT3 encoder (default) or experimental fixed-window CUDA graph")
     parser.add_argument("--mrt2-load", choices=("auto", "cpu", "direct"), default="auto",
                         help="Auto CPU-stages Base before BF16 CUDA transfer; Small loads directly")
     parser.add_argument("--mrt2-mode", choices=("streaming", "reference", "graph"), default="streaming",
@@ -375,6 +406,8 @@ def main():
     parser.add_argument("--profile", action="store_true",
                         help="Print synchronized MRT2 streaming or MRT3 stage timings at session end")
     args = parser.parse_args()
+    if args.mrt3_encoder_mode == "graph" and (args.model != "mrt3" or args.eager):
+        parser.error("--mrt3-encoder-mode graph requires --model mrt3 without --eager")
     if os.name == "nt" and args.model != "echo":
         # Protect direct worker launches too, not only the PowerShell setup.
         from storage import configure_storage, d_path
