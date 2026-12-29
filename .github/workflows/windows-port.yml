@@ -1,0 +1,32 @@
+name: Windows port build
+
+on:
+  push:
+    branches: [windows-juce-port]
+    paths:
+      - 'windows/**'
+      - 'core/include/magentart/ring_buffer.h'
+      - 'core/src/midi_note_tracker.*'
+      - '.github/workflows/windows-port.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Portable worker protocol tests
+        run: python -m unittest discover -s windows/tests -v
+      - name: Configure JUCE targets
+        run: cmake -S windows -B build-windows -G "Visual Studio 17 2022" -A x64
+      - name: Compile host and tests
+        run: cmake --build build-windows --config Release --parallel 2
+      - name: Run portable core tests
+        run: ctest --test-dir build-windows -C Release --output-on-failure
