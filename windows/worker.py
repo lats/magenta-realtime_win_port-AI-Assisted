@@ -285,6 +285,10 @@ class MRT3(TorchAdapter):
                 self.engine = A2AEngine(*models, use_graph=False)
                 self.engine.capture()
                 self.name = "MRT3 (eager fallback)"
+        self.profile = None
+        if args.profile:
+            from mrt3_profile import MRT3Profile
+            self.profile = MRT3Profile(self.engine, self.torch.cuda.synchronize)
         self.reset()
         self.report_cuda_memory("MRT3 ready")
 
@@ -294,24 +298,40 @@ class MRT3(TorchAdapter):
             "input_frames": self.engine.frames_in,
             "generated_frames": self.engine.frames_generated,
         }, indent=2), flush=True)
+        if self.profile and self.profile.frames > self.profile.warmup:
+            print(json.dumps(self.profile.report(), indent=2), flush=True)
         self.report_cuda_memory("MRT3 session ended")
 
     def reset(self):
         self.engine.reset()
         self.engine.set_controls(seed=self.args.seed)
         self.last_controls = None
+        if self.profile:
+            self.profile.reset()
+
+    def stage(self, name, fn):
+        return self.profile.call(name, fn) if self.profile else fn()
 
     def process(self, meta, pcm):
-        frame = self.np.frombuffer(pcm, dtype="<f4").reshape(FRAME_SAMPLES, 2).copy()
-        frame = self.np.clip(self.np.nan_to_num(frame, nan=0, posinf=0, neginf=0), -1, 1)
-        settings = (meta["prompt"], meta["temperature"], meta["top_k"])
-        with self.torch.no_grad():
+        def input_pcm():
+            frame = self.np.frombuffer(pcm, dtype="<f4").reshape(FRAME_SAMPLES, 2).copy()
+            return self.np.clip(self.np.nan_to_num(frame, nan=0, posinf=0, neginf=0), -1, 1)
+
+        def controls():
+            settings = (meta["prompt"], meta["temperature"], meta["top_k"])
             if settings != self.last_controls:
                 self.engine.set_controls(style=self.style(settings[0]), temperature=settings[1], top_k=settings[2])
                 self.last_controls = settings
+
+        frame = self.stage("input_pcm", input_pcm)
+        with self.torch.no_grad():
+            self.stage("controls", controls)
             # MRT3 is audio-to-audio. MIDI conditioning is MRT2-only.
-            audio = self.engine.process(frame)
-        return self.encode(audio)
+            audio = self.stage("engine_total", lambda: self.engine.process(frame))
+        result = self.stage("output_pcm", lambda: self.encode(audio))
+        if self.profile:
+            self.profile.finish_frame()
+        return result
 
 
 def serve_connection(sock, backend):
@@ -352,13 +372,13 @@ def main():
     parser.add_argument("--mrt2-mode", choices=("streaming", "reference", "graph"), default="streaming",
                         help="Streaming eager (default), experimental CUDA graph, or original generate() reference")
     parser.add_argument("--profile", action="store_true",
-                        help="Print synchronized MRT2 streaming stage timings at session end")
+                        help="Print synchronized MRT2 streaming or MRT3 stage timings at session end")
     args = parser.parse_args()
     if args.mrt3_checkpoint is not None or args.mrt3_encoder is not None:
         if args.model != "mrt3" or args.model_dir is not None or args.mrt3_checkpoint is None or args.mrt3_encoder is None:
             parser.error("--mrt3-checkpoint and --mrt3-encoder must be used together with --model mrt3, without --model-dir")
-    if args.profile and (not args.model.startswith("mrt2_") or args.mrt2_mode == "reference"):
-        parser.error("--profile requires MRT2 streaming or graph mode")
+    if args.profile and (args.model == "echo" or (args.model.startswith("mrt2_") and args.mrt2_mode == "reference")):
+        parser.error("--profile requires MRT2 streaming/graph or MRT3 mode")
     backend = Echo() if args.model == "echo" else MRT3(args) if args.model == "mrt3" else MRT2(args)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((HOST, PORT))

@@ -336,11 +336,30 @@ test stimulus is a low-amplitude stereo 1 kHz diagnostic tone, not music.
 It checks valid response frames, non-silence and throughput, not
 accompaniment quality. The worker prints memory counters and graph mode
 at startup and session end. No additional dependencies are required
-beyond the existing Windows worker setup. Actual MRT3 Windows / RTX 4060
-loading, capture and latency still need validation. If graph capture
+beyond the existing Windows worker setup. Confirmed on Windows / RTX 4060:
+MRT3 raw checkpoint loading and graph capture fit in 8 GiB (4,782.7 MiB
+peak process allocated, 2,013 MiB device free at session end), and all 100
+measured frames were active. With 60 warm-up frames, mean 57.271 ms,
+p95 61.421 ms, p99 68.119 ms, and 0.698x real-time throughput. All measured
+frames exceeded the 40 ms deadline. If graph capture
 fails, restart with `--eager` to isolate inference from graph capture.
 Do not assume MRT2's graph performance carries over to MRT3, since the
 latter also encodes live audio.
+
+### MRT3 stage profiling
+
+Restart the same MRT3 worker with `--profile`, and run
+`py -3.12 .\windows\smoke_test.py --expect-model mrt3 --frames 100 --warmup 60`
+in a second terminal. After 60 warm-up frames the profiler measures
+input PCM, controls, SpectroStream encoder features, the Depthformer step
+(including conditioning and graph replay), streaming decoder and output
+PCM with CUDA synchronization. It uses the pinned engine's actual methods
+and does not change the capture or model precision. The engine total is
+inclusive of its three nested stage timings. The residual includes RVQ,
+transfers, token conversion, embeddings, FIFO and profiler overhead; it
+is not an isolated quantizer measurement. Use unprofiled smoke results
+for actual throughput and stage timings to choose optimizations.
+CUDA synchronization is deliberately opt-in.
 
 ## Tests
 
@@ -359,9 +378,10 @@ in-place stereo output, and basic input/output handling. Python tests cover
 echo, fragmented TCP reads, malformed metadata, and truncated frames.
 The C++ portable tests and Python protocol tests passed on Linux, and the
 first GitHub Actions MSVC build (Standalone and VST3) and core tests passed.
-Windows CUDA inference and sustained MRT2 Small worker performance are
-validated on the RTX 4060. Actual Windows DAW loading, MRT3 inference and
-end-to-end audio latency remain to be validated.
+Windows CUDA inference (MRT2 Small/Base and MRT3) and sustained MRT2
+Small worker performance are validated on the RTX 4060. Actual Windows
+DAW loading, real-time Base/MRT3 and end-to-end audio latency remain to
+be validated.
 
 ## Remaining steps toward full function
 
