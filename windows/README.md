@@ -147,6 +147,42 @@ the MRT2 MIDI notes. Change models by stopping/restarting the worker.
 Both applications use the same processor. The first release target is a
 stereo VST3 effect that accepts MIDI, not a separate VST3 instrument.
 
+## GPU smoke test: MRT2 Small first
+
+Run these commands from the repository root after `setup-worker.ps1` succeeds.
+The official MRT2 Small raw checkpoint is about 1.13 GB. Its model repository
+and SHA-256 are pinned below. Review the model card and license before use.
+
+```powershell
+$Py = ".\windows\.venv\Scripts\python.exe"
+$Assets = Join-Path $env:LOCALAPPDATA "MagentaRTWindows\assets"
+& $Py -c "import sys; from huggingface_hub import hf_hub_download; hf_hub_download('google/magenta-realtime-2', 'checkpoints/mrt2_small.safetensors', revision='010aa0dcb0dfd27b24f0ad07b4dad63e8f9521cc', local_dir=sys.argv[1])" $Assets
+$Expected = "5dd1cbc7c606c512c21de0bcb04d4818bf0a3b873d7cbb9d1556d67d3b034de3"
+if ((Get-FileHash (Join-Path $Assets "checkpoints\mrt2_small.safetensors") -Algorithm SHA256).Hash -ne $Expected) { throw "MRT2 Small checkpoint hash mismatch" }
+& $Py .\windows\worker.py --model mrt2_small --assets-root $Assets
+```
+
+Wait for the listening message. With the standalone and VST3 **disconnected**
+(the worker accepts only one session), open a second PowerShell window at
+the repository root:
+
+```powershell
+py -3.12 .\windows\smoke_test.py --expect-model mrt2_small --frames 100 --warmup 10
+```
+
+The client validates all returned frame sizes, model identity, sequencing,
+finite PCM and non-silence after warmup. It prints the frame latency
+distribution and throughput relative to the 40 ms budget. A functional
+pass does not imply real-time performance. The p95 should ideally remain
+below 40 ms with headroom; the test runs as fast as possible and excludes
+warm-up, so DAW rendering and sustained-session tests are still required.
+It does not save or play generated audio. An optional `--prompt` requires
+the worker to be started with MusicCoCa resources.
+
+To verify the diagnostic client without a GPU/weights, run the echo worker,
+then use `--expect-model echo` instead. Disconnect the test client before
+using the DAW. Use `nvidia-smi` in another terminal for GPU/VRAM information.
+
 ## Tests
 
 Portable core with no JUCE or inference dependency:
@@ -162,9 +198,10 @@ C++ tests cover SPSC wrap/ordering under concurrency, original MIDI
 onset/release latching, unsupported sample rate, worker connect/disconnect,
 in-place stereo output, and basic input/output handling. Python tests cover
 echo, fragmented TCP reads, malformed metadata, and truncated frames.
-The C++ portable tests were run with g++ on Linux and all five Python
-tests passed. No Windows JUCE compilation, DAW loading, CUDA inference,
-model downloads or long-session benchmarks have yet been completed.
+The C++ portable tests and Python protocol tests passed on Linux, and the
+first GitHub Actions MSVC build (Standalone and VST3) and core tests passed.
+Actual Windows DAW loading, CUDA inference, and sustained performance remain
+to be validated; this diagnostic is tested with echo and simulated models.
 
 ## Remaining steps toward full function
 

@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise a running MRT worker without a DAW, saving no generated audio."""
+import argparse
+import json
+import math
+import socket
+import statistics
+import struct
+import sys
+import time
+
+import worker
+
+FRAME_MS = 1000 * worker.FRAME_SAMPLES / 48000
+# A conservative test threshold, not a loudness or musical-quality metric.
+ACTIVE_PEAK = 1e-5
+
+
+def percentile(values, p):
+    """Nearest-rank percentile."""
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(p * len(ordered)) - 1)]
+
+
+def exchange(sock, seq, prompt, pcm):
+    metadata = json.dumps({
+        "seq": seq, "prompt": prompt, "temperature": 1.0,
+        "top_k": 40, "notes": [-1] * 128,
+    }, ensure_ascii=True).encode("utf-8")
+    if len(metadata) > worker.MAX_META:
+        raise ValueError("Request metadata too large")
+    start = time.perf_counter()
+    sock.sendall(struct.pack("<4sI", b"MRT1", len(metadata)) + metadata + pcm)
+    magic, size = struct.unpack("<4sI", worker.recv_exact(sock, 8))
+    if magic != b"MRO1" or not 0 < size <= worker.MAX_META:
+        raise ValueError("Invalid response header")
+    response = json.loads(worker.recv_exact(sock, size).decode("utf-8"))
+    if not isinstance(response, dict) or response.get("seq") != seq:
+        raise ValueError("Unexpected response sequence")
+    if response.get("ok") is not True:
+        raise RuntimeError(response.get("error", "Worker rejected request"))
+    result = worker.recv_exact(sock, worker.FRAME_BYTES)
+    elapsed = (time.perf_counter() - start) * 1000
+    model = response.get("model")
+    if not isinstance(model, str):
+        raise ValueError("No model identifier returned")
+    return model, result, elapsed
+
+
+def benchmark(address, expected, frames=100, warmup=10, prompt="", timeout=15.0):
+    if frames < 1 or warmup < 0 or timeout <= 0 or not math.isfinite(timeout):
+        raise ValueError("Invalid frame count, warm-up or timeout")
+    if len(prompt.encode("utf-8")) > 4096:
+        raise ValueError("Prompt exceeds the worker limit (4096 UTF-8 bytes)")
+    # Echo verifies exact PCM loopback; MRT2 ignores input and generates from
+    # its own state. Notes are masked: this is an unconditioned model check.
+    pcm = struct.pack("<f", 0.125) * (worker.FRAME_BYTES // 4) if expected == "echo" else bytes(worker.FRAME_BYTES)
+    durations = []
+    active = 0
+    first_active = None
+    peak = 0.0
+    observed = None
+
+    with socket.create_connection(address, timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for i in range(warmup + frames):
+            model, result, duration = exchange(sock, i + 1, prompt, pcm)
+            if model.split(" ", 1)[0].lower() != expected:
+                raise RuntimeError(f"Expected {expected}, worker returned {model}")
+            if observed is not None and observed != model:
+                raise RuntimeError("Model identifier changed during session")
+            observed = model
+            if expected == "echo" and result != pcm:
+                raise ValueError("Echo output differs from input")
+            values = struct.unpack("<" + "f" * (worker.FRAME_BYTES // 4), result)
+            if not all(math.isfinite(value) for value in values):
+                raise ValueError(f"Non-finite PCM in frame {i + 1}")
+            frame_peak = max(abs(value) for value in values)
+            if frame_peak > ACTIVE_PEAK and first_active is None:
+                first_active = i + 1
+            if i >= warmup:
+                durations.append(duration)
+                peak = max(peak, frame_peak)
+                active += int(frame_peak > ACTIVE_PEAK)
+
+    mean = statistics.mean(durations)
+    return {
+        "model": observed,
+        "frames": frames,
+        "warmup_frames": warmup,
+        "first_active_frame": first_active,
+        "active_measured_frames": active,
+        "peak": round(peak, 8),
+        "mean_ms": round(mean, 3),
+        "p50_ms": round(percentile(durations, 0.5), 3),
+        "p95_ms": round(percentile(durations, 0.95), 3),
+        "p99_ms": round(percentile(durations, 0.99), 3),
+        "max_ms": round(max(durations), 3),
+        "budget_ms": FRAME_MS,
+        "over_budget_frames": sum(value > FRAME_MS for value in durations),
+        "throughput_realtime_multiple": round(FRAME_MS / mean, 3),
+        "functional_pass": active > 0,
+        "p95_within_budget": percentile(durations, 0.95) <= FRAME_MS,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expect-model", choices=("echo", "mrt2_small", "mrt2_base"), default="mrt2_small")
+    parser.add_argument("--frames", type=int, default=100, help="Measured frames after warm-up")
+    parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--prompt", default="", help="Optional style text; needs MusicCoCa resources")
+    parser.add_argument("--timeout", type=float, default=15.0, help="Seconds per socket operation")
+    args = parser.parse_args()
+    try:
+        report = benchmark((worker.HOST, worker.PORT), args.expect_model,
+                           args.frames, args.warmup, args.prompt, args.timeout)
+    except (OSError, EOFError, ValueError, RuntimeError, struct.error) as exc:
+        print(f"Smoke test failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2))
+    if not report["functional_pass"]:
+        print("All measured output frames were effectively silent.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
