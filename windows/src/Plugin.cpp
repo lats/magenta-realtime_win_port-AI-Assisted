@@ -61,6 +61,7 @@ public:
         tree.setProperty("topK", c.topK, nullptr);
         tree.setProperty("midi", c.midi, nullptr);
         tree.setProperty("gain", volume.load(), nullptr);
+        tree.setProperty("prebufferFrames", bridge.prebufferFrames(), nullptr);
         juce::MemoryOutputStream stream(dest, false);
         tree.writeToStream(stream);
     }
@@ -75,6 +76,7 @@ public:
         c.midi = static_cast<bool>(tree.getProperty("midi", false));
         bridge.setControls(c);
         setVolume(static_cast<float>(tree.getProperty("gain", 0.7)));
+        bridge.setPrebufferFrames(static_cast<int>(tree.getProperty("prebufferFrames", 2)));
     }
 
     void setVolume(float v) { volume = juce::jlimit(0.0f, 1.0f, v); bridge.setGain(volume.load()); }
@@ -85,7 +87,7 @@ public:
 class Editor final : public juce::AudioProcessorEditor, private juce::Timer {
 public:
     explicit Editor(Processor& p) : AudioProcessorEditor(p), processor(p) {
-        setSize(540, 360);
+        setSize(600, 432);
         title.setText("Magenta RealTime · Windows", juce::dontSendNotification);
         title.setFont(juce::Font(juce::FontOptions(22.0f)));
         title.setColour(juce::Label::textColourId, juce::Colours::white);
@@ -98,6 +100,13 @@ public:
         setupSlider(temperature, temperatureLabel, "Temperature", 0.0, 3.0, 0.05);
         setupSlider(topK, topKLabel, "Top K", 1.0, 1024.0, 1.0);
         setupSlider(gain, gainLabel, "Volume", 0.0, 1.0, 0.01);
+        prebufferLabel.setText("Output buffer", juce::dontSendNotification);
+        prebuffer.addItem("1 frame (40 ms)", 1);
+        prebuffer.addItem("2 frames (80 ms)", 2);
+        prebuffer.setSelectedId(p.bridge.prebufferFrames(), juce::dontSendNotification);
+        prebuffer.onChange = [this] { processor.bridge.setPrebufferFrames(prebuffer.getSelectedId()); };
+        addAndMakeVisible(prebufferLabel);
+        addAndMakeVisible(prebuffer);
         midi.setButtonText("MRT2 MIDI conditioning");
         addAndMakeVisible(midi);
         connect.setButtonText("Connect");
@@ -106,6 +115,8 @@ public:
         status.setMinimumHorizontalScale(0.75f);
         addAndMakeVisible(status);
         addAndMakeVisible(metrics);
+        addAndMakeVisible(audioMetrics);
+        addAndMakeVisible(loadMetrics);
 
         const auto c = p.bridge.controls();
         prompt.setText(juce::String(c.prompt), false);
@@ -133,10 +144,13 @@ public:
         row(r, temperatureLabel, temperature);
         row(r, topKLabel, topK);
         row(r, gainLabel, gain);
+        row(r, prebufferLabel, prebuffer);
         midi.setBounds(r.removeFromTop(30));
         connect.setBounds(r.removeFromTop(32).removeFromLeft(130));
         status.setBounds(r.removeFromTop(28));
         metrics.setBounds(r.removeFromTop(24));
+        audioMetrics.setBounds(r.removeFromTop(24));
+        loadMetrics.setBounds(r.removeFromTop(24));
     }
 private:
     void setupSlider(juce::Slider& s, juce::Label& l, const char* name,
@@ -163,12 +177,20 @@ private:
         connect.setEnabled(b.state() != RealtimeBridge::State::unsupportedRate
                            && b.state() != RealtimeBridge::State::stopped);
         status.setText(juce::String(b.statusDetail()), juce::dontSendNotification);
+        prebuffer.setSelectedId(b.prebufferFrames(), juce::dontSendNotification);
         metrics.setText("Frame: " + juce::String(b.lastFrameMs(), 1) + " ms  |  Underruns: "
             + juce::String(static_cast<juce::int64>(b.underruns())) + "  |  Dropped samples: "
             + juce::String(static_cast<juce::int64>(b.droppedInputSamples())), juce::dontSendNotification);
+        audioMetrics.setText("Buffered: " + juce::String(b.bufferedMs(), 1) + " ms  |  Raw peak: "
+            + juce::String(b.rawPeak(), 3) + "  |  Clipped samples: "
+            + juce::String(static_cast<juce::int64>(b.clippedSamples())), juce::dontSendNotification);
+        loadMetrics.setText("Max frame: " + juce::String(b.maxFrameMs(), 1) + " ms  |  Late frames: "
+            + juce::String(static_cast<juce::int64>(b.lateFrames())) + " / "
+            + juce::String(static_cast<juce::int64>(b.processedFrames())), juce::dontSendNotification);
     }
     Processor& processor;
-    juce::Label title, promptLabel, temperatureLabel, topKLabel, gainLabel, status, metrics;
+    juce::Label title, promptLabel, temperatureLabel, topKLabel, gainLabel, prebufferLabel, status, metrics, audioMetrics, loadMetrics;
+    juce::ComboBox prebuffer;
     juce::TextEditor prompt;
     juce::Slider temperature, topK, gain;
     juce::ToggleButton midi;

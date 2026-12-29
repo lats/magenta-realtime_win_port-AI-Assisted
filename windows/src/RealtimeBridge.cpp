@@ -30,6 +30,12 @@ void RealtimeBridge::prepare(double hostRate) {
     underruns_ = 0;
     dropped_ = 0;
     frameMs_ = 0;
+    maxFrameMs_ = 0;
+    rawPeak_ = 0;
+    bufferedMs_ = 0;
+    processed_ = 0;
+    late_ = 0;
+    clipped_ = 0;
     if (std::abs(hostRate - sampleRate) > 0.5) {
         setDetail("Set the DAW or audio device to 48 kHz for this development build.");
         state_ = State::unsupportedRate;
@@ -77,6 +83,10 @@ void RealtimeBridge::setGain(float gain) noexcept {
     gain_.store(std::isfinite(gain) ? std::clamp(gain, 0.0f, 1.0f) : 0.0f);
 }
 
+void RealtimeBridge::setPrebufferFrames(int frames) noexcept {
+    prebufferFrames_.store(std::clamp(frames, 1, 2));
+}
+
 void RealtimeBridge::processAudio(const float* inL, const float* inR,
                                  float* outL, float* outR, int samples) noexcept {
     constexpr int chunkSize = 512;
@@ -100,8 +110,13 @@ void RealtimeBridge::processAudio(const float* inL, const float* inR,
             }
             // Full writes only; never block the DAW on a slow GPU.
             if (!input_.write(in.data(), count)) dropped_.fetch_add(n);
-            // Prime one complete model frame before playing. After underrun, re-prime.
-            if (!primed_ && output_.available() >= frameValues) primed_ = true;
+            // Two frames fit in the original ring (7680 of 8192 float values).
+            static_assert(2 * frameValues <= RingBuffer::kCapacity);
+            if (!primed_ && output_.available() >=
+                            static_cast<size_t>(prebufferFrames_.load()) * frameValues) {
+                primed_ = true;
+                smoothedGain_ = 0.0f; // fade in when starting/recovering
+            }
             if (primed_) {
                 if (!output_.read(out.data(), count)) {
                     underruns_.fetch_add(1);
@@ -115,12 +130,21 @@ void RealtimeBridge::processAudio(const float* inL, const float* inR,
             primed_ = false;
             std::fill_n(out.data(), count, 0.0f);
         }
+        // Only the output consumer may read available(); publish a snapshot for the UI.
+        bufferedMs_.store(static_cast<float>(output_.available()) * 500.0f / sampleRate,
+                          std::memory_order_relaxed);
         const float target = gain_.load(std::memory_order_relaxed);
+        uint64_t clipped = 0;
         for (int i = 0; i < n; ++i) {
             smoothedGain_ += alpha * (target - smoothedGain_);
-            outL[pos+i] = out[2*i] * smoothedGain_;
-            outR[pos+i] = out[2*i+1] * smoothedGain_;
+            const auto l = out[2*i] * smoothedGain_;
+            const auto r = out[2*i+1] * smoothedGain_;
+            clipped += static_cast<uint64_t>(std::abs(l) > 1.0f);
+            clipped += static_cast<uint64_t>(std::abs(r) > 1.0f);
+            outL[pos+i] = std::clamp(l, -1.0f, 1.0f);
+            outR[pos+i] = std::clamp(r, -1.0f, 1.0f);
         }
+        if (clipped) clipped_.fetch_add(clipped, std::memory_order_relaxed);
         pos += n;
     }
 }
@@ -168,12 +192,20 @@ void RealtimeBridge::run(std::stop_token stop) {
             }
             const auto start = std::chrono::steady_clock::now();
             backend_->process(request, output, stop);
-            frameMs_ = std::chrono::duration<float, std::milli>(
+            const float elapsed = std::chrono::duration<float, std::milli>(
                 std::chrono::steady_clock::now() - start).count();
+            maxFrameMs_.store(std::max(maxFrameMs_.load(), elapsed));
+            frameMs_ = elapsed;
+            if (elapsed > 40.0f) late_.fetch_add(1);
+            processed_.fetch_add(1);
             setDetail(backend_->description());
             if (enabled_.load() && !stop.stop_requested()) {
-                for (auto& value : output)
-                    value = std::isfinite(value) ? std::clamp(value, -1.0f, 1.0f) : 0.f;
+                float peak = 0.0f;
+                for (auto& value : output) {
+                    if (!std::isfinite(value)) value = 0.0f;
+                    peak = std::max(peak, std::abs(value));
+                }
+                rawPeak_ = peak; // preserve over-range floats until AFTER volume gain
                 output_.write(output.data(), frameValues);
             }
         } catch (const std::exception& e) {

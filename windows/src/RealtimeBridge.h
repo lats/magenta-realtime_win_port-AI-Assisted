@@ -29,6 +29,9 @@ public:
     Controls controls() const;
     std::string statusDetail() const;
     void setGain(float gain) noexcept;
+    // Applied on the next prime/re-prime, not in the middle of buffered playback.
+    void setPrebufferFrames(int frames) noexcept;
+    int prebufferFrames() const noexcept { return prebufferFrames_.load(); }
     void noteOn(int pitch) noexcept { notes_.noteOn(pitch); }
     void noteOff(int pitch) noexcept { notes_.noteOff(pitch); }
     void allNotesOff() noexcept;
@@ -41,6 +44,12 @@ public:
     uint64_t underruns() const noexcept { return underruns_.load(); }
     uint64_t droppedInputSamples() const noexcept { return dropped_.load(); }
     float lastFrameMs() const noexcept { return frameMs_.load(); }
+    float maxFrameMs() const noexcept { return maxFrameMs_.load(); }
+    uint64_t processedFrames() const noexcept { return processed_.load(); }
+    uint64_t lateFrames() const noexcept { return late_.load(); }
+    uint64_t clippedSamples() const noexcept { return clipped_.load(); }
+    float rawPeak() const noexcept { return rawPeak_.load(); }
+    float bufferedMs() const noexcept { return bufferedMs_.load(); }
 
 private:
     void run(std::stop_token);
@@ -54,7 +63,10 @@ private:
     std::atomic<bool> enabled_{false};
     std::atomic<uint64_t> session_{0};
     std::atomic<uint64_t> underruns_{0}, dropped_{0};
-    std::atomic<float> frameMs_{0}, gain_{0.7f};
+    std::atomic<uint64_t> processed_{0}, late_{0}, clipped_{0};
+    std::atomic<float> frameMs_{0}, maxFrameMs_{0}, rawPeak_{0}, bufferedMs_{0};
+    std::atomic<float> gain_{0.7f};
+    std::atomic<int> prebufferFrames_{2};
     mutable std::mutex controlsMutex_, detailMutex_;
     Controls controls_;
     std::string detail_;

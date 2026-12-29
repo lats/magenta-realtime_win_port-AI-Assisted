@@ -71,8 +71,12 @@ locations to D: for that process and its children. Direct CUDA worker
 launches also enforce D: model/resource paths and configure its caches,
 with defaults for migrated MRT2 and raw MRT3 checkpoints. No global
 Windows environment variables are changed. The operating system, driver,
-DAW and JUCE standalone settings may still have their own default
-locations; the routing does not control unrelated system processes or
+DAW may still have their own default locations. The custom standalone app
+stores automatic device/plugin/window settings in
+`$env:MRT_DATA_ROOT\standalone\MagentaRTWindows.settings`, not AppData.
+Launch it from an activated PowerShell; it rejects a missing or non-D:
+data root. Choose D: for manually saved presets as well. The routing
+does not control unrelated system processes or
 third-party writes that ignore these environment variables. Use a D:
 plugin scan path if your DAW supports it; do not copy the bundle to C:.
 
@@ -104,7 +108,14 @@ windows/build/MRTWindows_artefacts/Release/Standalone/
 windows/build/MRTWindows_artefacts/Release/VST3/
 ```
 
-Open the executable in Standalone or copy the entire generated `.vst3`
+Launch the standalone from an activated PowerShell:
+ 
+```powershell
+. .\windows\scripts\use-storage.ps1
+& (Get-ChildItem .\windows\build\MRTWindows_artefacts\Release\Standalone -Filter *.exe | Select-Object -First 1).FullName
+```
+
+Or copy the entire generated `.vst3`
 bundle into a VST3 scan location on D: configured in your DAW, if it
 supports custom VST3 paths. JUCE's licensing terms apply to distribution of these binaries;
 review them alongside the upstream Apache/model terms before distributing.
@@ -115,7 +126,8 @@ The echo mode needs only Python 3.12 — no GPU packages or models. In a
 separate PowerShell window:
 
 ```powershell
-py -3.12 .\windows\worker.py --model echo
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\worker.py --model echo
 ```
 
 Set the audio device or DAW project to **48 kHz**, start the standalone
@@ -827,13 +839,70 @@ The smoke test also reports over-full-scale frame/sample counts,
 inactive-frame count and longest run, consecutive round-trip deadline
 misses, and paced schedule lateness against the original 25 Hz clock.
 Inactive audio is not necessarily transport loss. The JUCE bridge
-currently clamps incoming float PCM to [-1,1] **before** volume gain,
-so peaks above 1 can clip at the host even with reduced UI volume.
+now preserves finite over-range float PCM through its output ring and
+applies smoothed volume **before** safety clipping. Non-finite values are
+replaced with silence. The host reports samples clipped after gain.
 For auditioning, opt into a worker-side trim (e.g.
 `--mrt3-output-trim-db -12`); this attenuates without hard clipping
 before the host and preserves the default raw level for benchmarks.
 It is not a limiter or a guarantee that every future sample is below
 full scale. No audio files are created by these diagnostics.
+
+## MRT3 native-batch validation and host qualification
+
+RTX 4060 8 GiB, PyTorch 2.8.0+cu128, FP8 temporal-depth, encoder/token
+graphs, sliced logits and fused depth QKV:
+
+| Measurement | Reference decoder | Native-batch decoder |
+|---|---:|---:|
+| Unprofiled mean (100 frames) | 38.145 ms | 36.105 ms |
+| Unprofiled p95 | 39.549 ms | 38.696 ms |
+| Deadline misses (>40 ms) | 3 | 0 |
+| Profiled streaming decoder mean | 10.612 ms | 5.313 ms |
+| Process allocated after session | 2639.3 MiB | 2682.0 MiB |
+
+Native-batch passed the 22-frame FP32 decoder/cache numerical parity
+test (max audio relative RMSE 0.00410). The combined FP8 path remains
+approximate; numerical checks do not establish perceptual equivalence.
+Both unpaced runs had 92 active measured frames out of 100. A sustained
+paced run is still required for the new decoder, followed by a live
+host test. Profiled timings are diagnostic, not the acceptance clock.
+
+First run the native-batch command above without profiling; in another
+activated PowerShell:
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 1500 --warmup 60 --paced
+```
+
+Then restart the worker with the identical flags plus
+`--mrt3-decoder-mode graph` and repeat. Confirm both the requested
+`decoder_opt` and actual `decoder_mode` in the session report; a setup
+fallback is not a successful graph comparison. Select eager if graph
+mode fails or does not improve pacing/memory. Compare deadline misses,
+longest miss streak, schedule lateness, inactive audio and raw peak.
+Keep the real-time host disconnected while testing.
+
+The JUCE host now supports a one- or two-frame output prebuffer (default
+two; applies at next prime or re-prime). Two frames reserve 80 ms of
+PCM before starting, versus 40 ms for one. This is a buffering target,
+not a measurement of full input-to-output latency. Re-prime fades audio
+in; it does not make a sustained model slower than real time usable.
+Metrics include latest/max request time, requests over 40 ms, queue
+occupancy, underruns, dropped input samples, raw peak and post-volume
+clipped samples. Counters reset on host audio preparation, not each
+connection. The callback retains its no-lock/no-allocation architecture.
+
+After the build passes, test echo first (section 2), then MRT2 Small
+and the winning MRT3 configuration. Keep the audio device at 48 kHz,
+leave the prebuffer at two, use a quiet input and low output volume,
+and observe counters during a multi-minute session. Try one frame
+only after two frames is stable. Use `--mrt3-output-trim-db -12` for
+initial MRT3 audition if desired; leave trim at zero for speed/peak
+comparisons. A VST3 test requires a DAW that can scan a D: location.
+Host resampling, true latency reporting/compensation and live
+Windows audio validation remain outstanding.
 
 ## Tests
 
@@ -846,16 +915,18 @@ ctest --test-dir windows/build-core -C Release --output-on-failure
 py -3.12 -m unittest discover -s windows/tests -v
 ```
 
-C++ tests cover SPSC wrap/ordering under concurrency, original MIDI
+C++ tests cover two-frame priming, gain-before-clipping, non-finite sanitation,
+SPSC wrap/ordering under concurrency, original MIDI
 onset/release latching, unsupported sample rate, worker connect/disconnect,
 in-place stereo output, and basic input/output handling. Python tests cover
 echo, fragmented TCP reads, malformed metadata, and truncated frames.
 The C++ portable tests and Python protocol tests passed on Linux, and the
 first GitHub Actions MSVC build (Standalone and VST3) and core tests passed.
-Windows CUDA inference (MRT2 Small/Base and MRT3) and sustained MRT2
-Small worker performance are validated on the RTX 4060. Actual Windows
-DAW loading, real-time Base/MRT3 and end-to-end audio latency remain to
-be validated.
+Windows CUDA inference (MRT2 Small/Base and MRT3), sustained MRT2
+Small and a prior paced FP8 MRT3 configuration are validated on the RTX 4060.
+The new native-batch configuration passes the short timing test; paced
+qualification, actual Windows DAW loading, real-time Base and end-to-end
+audio latency remain to be validated.
 
 ## Remaining steps toward full function
 
