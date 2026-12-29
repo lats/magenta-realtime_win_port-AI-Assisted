@@ -218,10 +218,45 @@ stage boundaries, excludes the first 10 frames and intentionally adds
 diagnostic overhead. Do not use profiling mode to measure normal
 throughput. Use the ordinary smoke-test timings for real-time performance.
 
-No model quantization, CUDA graph capture or compilation changes have been
-introduced for MRT2 in this step. The state/control behavior and profiler
-are tested with fakes, but actual GPU performance and codec parity need a
-Windows run. Reference mode remains available for debugging.
+MRT2 streaming eager was verified on the RTX 4060: 100/100 active
+frames, mean 95.110 ms, p95 109.706 ms, 0.421x real-time. The synchronized
+profile measured 80.902 ms Depthformer, 11.467 ms codec, and 0.212 ms other
+stages. No quantization or compilation changes are introduced. Reference
+mode remains available for debugging.
+
+### Experimental CUDA graph mode (MRT2)
+
+Capture the whole functional Depthformer step with a fixed-size temporal
+cache and incremental codec outside the graph. The first 42 frames (Small)
+still run eagerly to fill the real cache without inserting artificial
+history. The graph is captured during worker startup, not while a client is
+waiting. A startup token parity test compares several greedy and seeded
+stochastic steps against eager using changing input and sampling controls.
+The graph uses persistent cache addresses, copied conditioning and scalar
+controls, and per-codebook random values produced outside capture. No Triton
+or torch.compile dependency is needed; the model precision remains BF16.
+
+```powershell
+& $Py .\windows\worker.py --model mrt2_small --assets-root $Assets --mrt2-mode graph
+# in a second terminal (allow the cache to fill before measuring):
+py -3.12 .\windows\smoke_test.py --expect-model mrt2_small --frames 100 --warmup 60
+```
+
+Ensure the worker displays "MRT2 CUDA graph ready" and the smoke report's
+model string says "streaming CUDA graph". The worker prints counts of
+eager/graph frames on disconnect. With MRT2 Small and 160 total requests,
+expect 42 eager frames and 118 graph frames, with the first graph frame 43.
+If startup capture or the parity check fails, the worker attempts eager
+fallback and announces the reason; restart in streaming mode if the CUDA
+context is no longer usable. A replay failure ends the session rather than
+silently continuing from an invalid cache.
+
+Use a separate run with `--profile` only if needed; the graph profiler
+excludes the first 60 steps in MRT2 Small. For a longer fair eager-vs-graph
+comparison, also set the smoke-test warm-up to 60 in streaming eager mode.
+Graph mode is experimental and opt-in, and has not yet been tested against
+the Windows CUDA driver. Capture may increase VRAM and startup time.
+The default remains the verified incremental eager path.
 
 ## Tests
 

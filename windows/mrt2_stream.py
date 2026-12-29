@@ -53,12 +53,14 @@ class MRT2Stream:
     Source conditioning is cached *only* while style and notes are unchanged.
     """
 
-    def __init__(self, model, torch, make_sampler, seed=0, profile=False):
+    def __init__(self, model, torch, make_sampler, seed=0, profile=False, depth_graph=None):
         self.model = model
         self.torch = torch
         self.make_sampler = make_sampler
         self.seed = seed
-        self.profile = StageProfile(torch.cuda.synchronize) if profile else None
+        self.depth_graph = depth_graph
+        warmup = max(60, depth_graph.keep + 10) if depth_graph is not None else 10
+        self.profile = StageProfile(torch.cuda.synchronize, warmup=warmup) if profile else None
         self.reset()
 
     def reset(self):
@@ -71,6 +73,9 @@ class MRT2Stream:
         self.condition_key = None
         self.sampler_key = None
         self.sampler = None
+        self.eager_frames = 0
+        self.graph_frames = 0
+        self.graph_active = False
         if self.profile:
             self.profile.reset()
 
@@ -91,13 +96,33 @@ class MRT2Stream:
             self.sampler = self.make_sampler(temperature, top_k, self.generator)
             self.sampler_key = sampler_key
 
-    def frame(self, style, notes, temperature, top_k):
-        self.stage("conditioning", lambda: self.prepare_condition(style, notes, temperature, top_k))
-        # Same step and stochastic sampler as generate() at the pinned commit.
-        frame = self.stage("depthformer", lambda: self.model.model.decoder.step_f(
+    def depth_frame(self, temperature, top_k):
+        graph = self.depth_graph
+        if graph is not None and (self.graph_active or graph.ready(self.dstate)):
+            if not self.graph_active:
+                graph.copy_from(self.dstate)
+            try:
+                frame = graph.replay(self.source, self.generator, temperature, top_k)
+            except Exception as exc:
+                # The static GPU cache may be partially advanced; do not fall
+                # back mid-session and pretend that continuity was preserved.
+                raise RuntimeError("MRT2 graph replay failed; restart worker in streaming mode: "
+                                   + str(exc)) from exc
+            self.graph_active = True
+            self.graph_frames += 1
+            self.dstate = None
+            return frame
+
+        frame = self.model.model.decoder.step_f(
             self.dstate, self.source, sampler=self.sampler,
             temporal_step=self.model._temporal_step, depth_step=self.model._depth_step
-        ))
+        )
+        self.eager_frames += 1
+        return frame
+
+    def frame(self, style, notes, temperature, top_k):
+        self.stage("conditioning", lambda: self.prepare_condition(style, notes, temperature, top_k))
+        frame = self.stage("depthformer", lambda: self.depth_frame(temperature, top_k))
         return self.stage("streaming_codec", lambda: self.model.decode_stream(frame, self.codec_state))
 
     def finish_frame(self):
@@ -105,5 +130,12 @@ class MRT2Stream:
             self.profile.finish_frame()
 
     def report(self):
+        if self.depth_graph is not None:
+            print(json.dumps({
+                "depthformer_mode": "CUDA graph (after eager cache fill)",
+                "eager_frames": self.eager_frames,
+                "graph_frames": self.graph_frames,
+                "first_graph_frame": self.eager_frames + 1 if self.graph_frames else None,
+            }, indent=2), flush=True)
         if self.profile and self.profile.frames > self.profile.warmup:
             print(json.dumps(self.profile.report(), indent=2), flush=True)

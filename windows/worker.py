@@ -176,9 +176,36 @@ class MRT2(TorchAdapter):
         self.float_to_int16 = _float_to_int16
         self.stream = None
         self.state = None
-        if args.mrt2_mode == "streaming":
-            self.stream = MRT2Stream(self.model, self.torch, make_sampler, args.seed, args.profile)
-            self.name = args.model + " (streaming eager)"
+        if args.mrt2_mode != "reference":
+            depth_graph = None
+            if args.mrt2_mode == "graph":
+                from mrt2_graph import MRT2DepthGraph
+                print("Capturing MRT2 Depthformer CUDA graph and checking token parity...", flush=True)
+                try:
+                    with self.torch.no_grad():
+                        depth_graph = MRT2DepthGraph(self.model, self.torch, make_sampler)
+                except Exception as exc:
+                    print(f"MRT2 CUDA graph unavailable: {exc}", flush=True)
+                    print("Trying the incremental eager fallback.", flush=True)
+                if depth_graph is None:
+                    # A failed capture can leave CUDA unusable. Only fall back
+                    # if the device still synchronizes; otherwise restart.
+                    try:
+                        gc.collect()
+                        self.torch.cuda.synchronize()
+                        self.torch.cuda.empty_cache()
+                    except Exception as exc:
+                        raise RuntimeError("CUDA capture failed; restart worker with --mrt2-mode streaming") from exc
+                else:
+                    print(f"MRT2 CUDA graph ready; graph replay after {depth_graph.keep} eager frames.", flush=True)
+            self.stream = MRT2Stream(self.model, self.torch, make_sampler, args.seed, args.profile,
+                                     depth_graph=depth_graph)
+            if depth_graph is not None:
+                self.name = args.model + " (streaming CUDA graph)"
+            elif args.mrt2_mode == "graph":
+                self.name = args.model + " (streaming eager fallback)"
+            else:
+                self.name = args.model + " (streaming eager)"
         else:
             self.name = args.model + " (eager reference)"
 
@@ -290,13 +317,13 @@ def main():
     parser.add_argument("--musiccoca-dir", type=Path)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--eager", action="store_true", help="Disable MRT3 CUDA graph capture")
-    parser.add_argument("--mrt2-mode", choices=("streaming", "reference"), default="streaming",
-                        help="Incremental codec and cached conditioning, or original generate() path")
+    parser.add_argument("--mrt2-mode", choices=("streaming", "reference", "graph"), default="streaming",
+                        help="Streaming eager (default), experimental CUDA graph, or original generate() reference")
     parser.add_argument("--profile", action="store_true",
                         help="Print synchronized MRT2 streaming stage timings at session end")
     args = parser.parse_args()
-    if args.profile and (not args.model.startswith("mrt2_") or args.mrt2_mode != "streaming"):
-        parser.error("--profile requires MRT2 streaming mode")
+    if args.profile and (not args.model.startswith("mrt2_") or args.mrt2_mode == "reference"):
+        parser.error("--profile requires MRT2 streaming or graph mode")
     backend = Echo() if args.model == "echo" else MRT3(args) if args.model == "mrt3" else MRT2(args)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((HOST, PORT))
