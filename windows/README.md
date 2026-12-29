@@ -512,6 +512,44 @@ graph replays. Repeat with `--profile` to isolate the two token stages.
 The graph defaults to off and has not yet been validated on CUDA
 hardware. If capture/parity fails and CUDA synchronizes, eager token
 ops are retained; otherwise restart with `--mrt3-token-mode eager`.
+Confirmed on the RTX 4060 (encoder + token graphs, original streaming
+decoder): 10 eager and 149 graph RVQ calls, 159 embedding graph
+replays, 47.635 ms mean, 48.161 ms p95, 51.169 ms p99, 0.840x real-time
+throughput, and 4,791.4 MiB peak allocated.
+
+### Experimental MRT3 codebook-specific BF16 logit projection
+
+The pinned sampler computes 12,294 logits for every one of its 12
+codebook steps, but uses only the corresponding 1,024 entries (after
+six reserved tokens). Prepack each relevant BF16 kernel interval and
+bias once, compute only the selected interval, and pad unused logits
+to preserve the original sampler and soft-cap operation. Full
+vocabulary debug outputs continue using the original head. This
+reduces the projected columns per step by about 91.7%; the rest of
+the transformer is unchanged and the end-to-end speedup is smaller.
+The original weights are retained, so the packed intervals add
+roughly 24 MiB of BF16 storage. This is not quantization, but a
+different GEMM shape can change BF16 rounding. Startup checks
+all selected head intervals with numerical tolerances, then compares
+exact tokens from greedy and seeded stochastic calls to the
+original sampler. Private generators avoid disturbing session RNG.
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\worker.py --model mrt3 --mrt3-encoder-mode graph --mrt3-token-mode graph --mrt3-logit-mode sliced
+# Second PowerShell:
+. .\windows\scripts\use-storage.ps1
+& $Py .\windows\smoke_test.py --expect-model mrt3 --frames 100 --warmup 60
+```
+
+Confirm the model string includes `+ sliced logits` and the worker
+reports `"logit_mode": "sliced"`. The original encoder and token graph
+counts are unchanged. Keep the decoder eager for comparison with the
+47.635 ms baseline. Run again with `--profile` to inspect Depthformer
+timing. If startup validation fails, the original full head is
+retained; if CUDA becomes unusable, restart with
+`--mrt3-logit-mode full`. The new mode is opt-in and requires
+Windows GPU validation.
 
 ## Tests
 
