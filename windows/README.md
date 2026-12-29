@@ -19,7 +19,9 @@ DAW / Windows audio device and MIDI
 
 The callback performs no network operations, Python calls, allocations, or
 mutex acquisitions. The bridge sends 1920 stereo samples (40 ms at 48 kHz)
-per request. Upstream MIDI onset latching is retained. A small shared ring
+per request. Host-rate stereo samples are converted on the inference thread
+with persistent SpeexDSP filters; 48 kHz bypasses SRC entirely. Upstream MIDI
+onset latching is retained. A small shared ring
 buffer fix acquires the consumer cursor before the producer reuses storage.
 
 The worker loads one model per process. MRT2 defaults to the pinned fork's incremental `decode_stream` and
@@ -33,6 +35,10 @@ still require restarting the worker. MRT2 currently uses eager inference
 (no Triton, AOTI or torch.compile). Changing text embeds the prompt on CPU
 and can interrupt real-time delivery.
 
+Pinned [SpeexDSP 1.2.1](https://github.com/xiph/speexdsp/tree/1b28a0f61bc31162979e1f26f3981fc3637095c8):
+only the floating-point stereo resampler is statically linked, with
+project-prefixed symbols. Its license is in third_party/speexdsp-COPYING.txt
+and copied alongside the built targets.
 Pinned JUCE: 8.0.10 (`3af3ce009f6a02f6fa651008fffb5b41743a9fab`).
 Pinned [PyTorch fork](https://github.com/multimodalart/magenta-realtime-torch/tree/a67c9901523efaeb0b7fae3943547e0e809c0341).
 No Python/LibTorch/CUDA headers are required to build the host.
@@ -98,8 +104,9 @@ Run from repository root in PowerShell:
 
 If execution policy prevents running a local script, review it first and
 use a process-scoped execution policy (not a permanent system change).
-The CMake configuration downloads the pinned JUCE source; alternatively
-pass `-JucePath D:\path\to\JUCE` for an existing matching checkout.
+The CMake configuration downloads pinned JUCE and SpeexDSP sources inside the D: build directory; alternatively
+pass `-JucePath D:\path\to\JUCE` for an existing matching checkout, and/or `-SpeexPath D:\path\to\speexdsp`.
+No system-wide DSP installation is needed.
 
 Expected output folders:
 
@@ -130,7 +137,8 @@ separate PowerShell window:
 & $Py .\windows\worker.py --model echo
 ```
 
-Set the audio device or DAW project to **48 kHz**, start the standalone
+Start with **48 kHz** to verify the direct model-rate path, then repeat at
+44.1 and 96 kHz. Start the standalone
 or add the VST3 as a stereo effect accepting MIDI, then open the editor
 and click Connect. Feed a quiet test input signal to confirm stereo audio
 returns; avoid microphone-to-speaker feedback (use headphones or a DAW
@@ -884,11 +892,11 @@ mode fails or does not improve pacing/memory. Compare deadline misses,
 longest miss streak, schedule lateness, inactive audio and raw peak.
 Keep the real-time host disconnected while testing.
 
-The JUCE host now supports a one- or two-frame output prebuffer (default
-two; applies at next prime or re-prime). Two frames reserve 80 ms of
-PCM before starting, versus 40 ms for one. This is a buffering target,
-not a measurement of full input-to-output latency. Re-prime fades audio
-in; it does not make a sustained model slower than real time usable.
+The JUCE host supports a one- or two-frame output prebuffer (default
+two). Change it before connecting; restoring a different buffer setting
+disconnects an active session. Two frames reserve 80 ms of PCM before
+starting, versus 40 ms for one. Re-prime fades audio in; it does not make
+a model consistently slower than real time usable.
 Metrics include latest/max request time, requests over 40 ms, queue
 occupancy, underruns, dropped input samples, raw peak and post-volume
 clipped samples. Counters reset on host audio preparation, not each
@@ -901,21 +909,70 @@ and observe counters during a multi-minute session. Try one frame
 only after two frames is stable. Use `--mrt3-output-trim-db -12` for
 initial MRT3 audition if desired; leave trim at zero for speed/peak
 comparisons. A VST3 test requires a DAW that can scan a D: location.
-Host resampling, true latency reporting/compensation and live
-Windows audio validation remain outstanding.
+The native-batch worker remains unchanged by the host implementation.
+Validate live Windows audio, including actual host latency and jitter,
+before treating the following nominal latency report as exact.
+
+## Host sample rates, automation and latency
+
+The worker protocol stays fixed at 48 kHz stereo, 25 inference frames/s.
+The host accepts integer rates divisible by 25 between 16 and 192 kHz,
+including 44.1, 48, 88.2, 96, 176.4 and 192 kHz. No rate change is required
+in the Python worker. Each request consumes 40 ms of host audio, runs
+the two-channel band-limited SpeexDSP converter (quality 7), processes
+one model frame, and converts the returned audio back to the host rate.
+At 48 kHz both filters are bypassed. Resampling work and allocations
+are confined to host preparation or the inference thread. The ring
+capacity scales with the device rate while retaining the original SPSC
+algorithm. Gain smoothing retains its 10 ms constant at every rate.
+
+A successful connection starts nominal playout after one additional
+40 ms frame beyond the selected prebuffer: 80 ms with one frame, 120 ms
+with two, plus SRC filter delay. The processor reports this value
+in host samples via JUCE setLatencySamples for DAW compensation, and
+shows the host rate, nominal latency and any startup lateness. If the
+server has not produced enough audio by then or there is an underrun,
+the host waits/re-primes; this is NOT sample-accurate compensation
+for model lookahead, actual execution jitter, or post-underrun drift.
+Measure end-to-end with an echo impulse before relying on PDC in a mix.
+Counters accumulate until device re-prepare, except startup lateness
+which resets on a new connection. Disconnect can cancel a pending socket
+transfer, even if the user immediately reconnects. A server still
+computing a frame may take time before it can accept the new session.
+
+Temperature, Top K, MRT2 MIDI conditioning and Volume now have stable
+JUCE VST3 parameter IDs, editor attachments, and audio-block atomic
+snapshots. Existing saved state remains readable. Prompt changes are
+committed by Apply or Enter rather than embedding every keystroke;
+prompt embedding may still stall a live MRT2 session. The output
+prebuffer and text prompt are not automatable. Worker selection is
+still external, only one live client per worker is supported, and
+MIDI event timing is still frame-level, not host sample accurate.
+
+Offline/faster-than-real-time render is explicitly unsupported: the
+processor disconnects and outputs silence if the DAW marks processing
+non-real-time. Capture/record in real time instead. Live VST3 host
+automation and PDC must be tested in the actual DAW.
 
 ## Tests
 
-Portable core with no JUCE or inference dependency:
+Portable core with no JUCE, Python inference or GPU dependency (pinned SpeexDSP source is fetched):
 
 ```powershell
+. .\windows\scripts\use-storage.ps1
 cmake -S windows -B windows/build-core -DMRT_BUILD_HOST=OFF
 cmake --build windows/build-core --config Release
 ctest --test-dir windows/build-core -C Release --output-on-failure
-py -3.12 -m unittest discover -s windows/tests -v
+& $Py -m unittest discover -s windows/tests -v
 ```
 
-C++ tests cover two-frame priming, gain-before-clipping, non-finite sanitation,
+The Windows host test also instantiates the JUCE processor without an
+audio device or worker, checks reported latency and parameter-state
+round trips, and confirms disconnected/offline processing is silent.
+C++ tests cover exact 40 ms rate conversion across standard rates, 48 kHz
+bypass, stereo history reset, rejection of an above-Nyquist test signal,
+variable-size callback blocks, connection cancellation and rapid reconnect,
+two-frame priming, gain-before-clipping, non-finite sanitation,
 SPSC wrap/ordering under concurrency, original MIDI
 onset/release latching, unsupported sample rate, worker connect/disconnect,
 in-place stereo output, and basic input/output handling. Python tests cover
@@ -934,12 +991,13 @@ audio latency remain to be validated.
 2. Validate MRT2-small, then MRT2-base and MRT3 on real RTX hardware. Benchmark
    p50/p95/p99 frame time against the 40 ms budget, VRAM, startup cost and
    long sessions; optimize MRT2 streaming and bounded cache/history management.
-3. Add 44.1/96 kHz and other host rates using a proper bidirectional streaming
-   resampler, latency reporting, transport behavior, and full underrun recovery.
+3. Verify the implemented rate conversion, nominal PDC and live automation
+   across Windows devices and DAWs. Add sample-accurate transport behavior,
+   measured/model-specific latency and deadline-aligned underrun recovery.
 4. Replace prototype loopback transport with a supervised local service
    (named pipe/shared memory or authenticated per-session transport), including
    crash recovery, cancellation, model selector, and multi-instance policy.
-5. Add parameter automation, full conditioning (drums, style audio, CFG, roles,
+5. Extend parameter automation and add full conditioning (drums, style audio, CFG, roles,
    mirror/other MRT3 controls), MIDI timing, a dedicated instrument target if
    needed, model/resource management and installers. Existing upstream examples
    and UI are not yet feature-equivalent.

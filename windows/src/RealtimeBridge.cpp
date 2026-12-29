@@ -5,16 +5,16 @@
 #include <cmath>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace mrtwin {
 using namespace std::chrono_literals;
-using magentart::core::RingBuffer;
+
 
 RealtimeBridge::RealtimeBridge(std::unique_ptr<InferenceBackend> backend)
     : backend_(std::move(backend)) {
     if (!backend_) throw std::invalid_argument("Inference backend is required");
-    input_.set_virtual_capacity(RingBuffer::kCapacity);
-    output_.set_virtual_capacity(RingBuffer::kCapacity);
+
 }
 RealtimeBridge::~RealtimeBridge() { shutdown(); }
 
@@ -25,7 +25,9 @@ void RealtimeBridge::prepare(double hostRate) {
     allNotesOff();
     for (int i = 0; i < 128; ++i) notes_.evaluateAndUpdate(i);
     primed_ = false;
-    audioSession_ = session_.load();
+    everPrimed_ = false;
+    playoutWait_ = 0;
+    audioSession_ = 0;
     smoothedGain_ = 0;
     underruns_ = 0;
     dropped_ = 0;
@@ -36,17 +38,37 @@ void RealtimeBridge::prepare(double hostRate) {
     processed_ = 0;
     late_ = 0;
     clipped_ = 0;
-    if (std::abs(hostRate - sampleRate) > 0.5) {
-        setDetail("Set the DAW or audio device to 48 kHz for this development build.");
+    startupLate_ = 0;
+    converter_.reset();
+    hostRate_ = 0.f;
+    hostFrameSamples_ = 0;
+    filterLatency_ = 0;
+    if (!RateConverter::supports(hostRate)) {
+        setDetail("Unsupported audio rate (use 44.1, 48, 88.2, 96, 176.4 or 192 kHz).");
         state_ = State::unsupportedRate;
         return;
     }
+    try {
+        converter_ = std::make_unique<RateConverter>(static_cast<unsigned>(std::round(hostRate)));
+    } catch (const std::exception& e) {
+        setDetail(e.what());
+        state_ = State::unsupportedRate;
+        return;
+    }
+    hostRate_ = static_cast<float>(hostRate);
+    hostFrameSamples_ = static_cast<int>(converter_->hostFrames());
+    filterLatency_ = static_cast<int>(converter_->filterLatencySamples());
+    gainAlpha_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.01 * hostRate)));
+    // Preserve the same ~85.33 ms stereo ring capacity at every rate.
+    const auto capacity = static_cast<size_t>(std::ceil(hostRate * 8192.0 / sampleRate / 2.0)) * 2;
+    input_.set_virtual_capacity(capacity);
+    output_.set_virtual_capacity(capacity);
     setDetail("Start the local worker, then connect.");
     state_ = State::idle;
     thread_ = std::jthread([this](std::stop_token stop) { run(stop); });
 }
 void RealtimeBridge::shutdown() {
-    enabled_ = false;
+    setEnabled(false);
     if (thread_.joinable()) {
         thread_.request_stop();
         thread_.join();
@@ -55,21 +77,33 @@ void RealtimeBridge::shutdown() {
 }
 void RealtimeBridge::setEnabled(bool enabled) noexcept {
     const auto s = state_.load();
-    enabled_.store(enabled && s != State::stopped && s != State::unsupportedRate);
+    const uint64_t desired = enabled && s != State::stopped && s != State::unsupportedRate ? 1u : 0u;
+    auto previous = intent_.load();
+    while ((previous & 1u) != desired) {
+        const auto next = ((previous + 2u) & ~uint64_t{1}) | desired;
+        if (intent_.compare_exchange_weak(previous, next)) break;
+    }
 }
 void RealtimeBridge::allNotesOff() noexcept {
     for (int i = 0; i < 128; ++i) notes_.noteOff(i);
 }
 void RealtimeBridge::setControls(Controls c) {
-    c.prompt.resize(std::min(c.prompt.size(), size_t{4096}));
-    c.temperature = std::isfinite(c.temperature) ? std::clamp(c.temperature, 0.0f, 3.0f) : 1.0f;
-    c.topK = std::clamp(c.topK, 1, 1024);
+    setPrompt(std::move(c.prompt));
+    setRealtimeControls(c.temperature, c.topK, c.midi);
+}
+void RealtimeBridge::setPrompt(std::string prompt) {
+    prompt.resize(std::min(prompt.size(), size_t{4096}));
     std::lock_guard lock(controlsMutex_);
-    controls_ = std::move(c);
+    prompt_ = std::move(prompt);
+}
+void RealtimeBridge::setRealtimeControls(float temperature, int topK, bool midi) noexcept {
+    temperature_.store(std::isfinite(temperature) ? std::clamp(temperature, 0.f, 3.f) : 1.f);
+    topK_.store(std::clamp(topK, 1, 1024));
+    midi_.store(midi);
 }
 Controls RealtimeBridge::controls() const {
     std::lock_guard lock(controlsMutex_);
-    return controls_;
+    return {prompt_, temperature_.load(), topK_.load(), midi_.load()};
 }
 void RealtimeBridge::setDetail(std::string s) {
     std::lock_guard lock(detailMutex_);
@@ -84,37 +118,51 @@ void RealtimeBridge::setGain(float gain) noexcept {
 }
 
 void RealtimeBridge::setPrebufferFrames(int frames) noexcept {
-    prebufferFrames_.store(std::clamp(frames, 1, 2));
+    const int requested = std::clamp(frames, 1, 2);
+    if (prebufferFrames_.exchange(requested) != requested) setEnabled(false);
 }
 
 void RealtimeBridge::processAudio(const float* inL, const float* inR,
                                  float* outL, float* outR, int samples) noexcept {
     constexpr int chunkSize = 512;
     std::array<float, chunkSize * 2> in{}, out{};
-    // 10 ms one-pole gain smoothing, as in the original runner.
-    constexpr float alpha = 0.0020811647f;
+    const float alpha = gainAlpha_;
+    const int hostFrames = hostFrameSamples_.load();
+    const auto hostValues = static_cast<size_t>(2 * hostFrames);
     for (int pos = 0; pos < samples; ) {
-        const int n = std::min(chunkSize, samples - pos);
-        const auto count = static_cast<size_t>(2 * n);
-        const bool connected = enabled_.load() && state_.load() == State::connected;
+        int n = std::min(chunkSize, samples - pos);
+        const auto currentSession = activeIntent_.load();
+        const auto requested = intent_.load();
+        const bool connected = (requested & 1u) && requested == currentSession
+                               && state_.load() == State::connected;
         if (connected) {
-            const auto currentSession = session_.load();
             if (audioSession_ != currentSession) {
                 output_.drain();
                 primed_ = false;
+                everPrimed_ = false;
+                startupLate_ = 0;
+                playoutWait_ = (prebufferFrames_.load() + 1) * hostFrames;
                 audioSession_ = currentSession;
             }
+            // Split a callback at the nominal playout boundary so steady-state
+            // start latency does not depend on the host's block size.
+            if (playoutWait_ > 0) n = std::min(n, playoutWait_);
+            const auto count = static_cast<size_t>(2 * n);
             for (int i = 0; i < n; ++i) {
                 in[2*i] = inL ? inL[pos+i] : 0.f;
                 in[2*i+1] = inR ? inR[pos+i] : in[2*i];
+                if (!std::isfinite(in[2*i])) in[2*i] = 0.f;
+                if (!std::isfinite(in[2*i+1])) in[2*i+1] = 0.f;
             }
             // Full writes only; never block the DAW on a slow GPU.
             if (!input_.write(in.data(), count)) dropped_.fetch_add(n);
-            // Two frames fit in the original ring (7680 of 8192 float values).
-            static_assert(2 * frameValues <= RingBuffer::kCapacity);
-            if (!primed_ && output_.available() >=
-                            static_cast<size_t>(prebufferFrames_.load()) * frameValues) {
+            // Fixed nominal startup delay, then re-prime on actual underrun.
+            const bool waiting = playoutWait_ > 0;
+            if (waiting) playoutWait_ -= n;
+            if (!waiting && !primed_ && output_.available() >=
+                            static_cast<size_t>(prebufferFrames_.load()) * hostValues) {
                 primed_ = true;
+                everPrimed_ = true;
                 smoothedGain_ = 0.0f; // fade in when starting/recovering
             }
             if (primed_) {
@@ -123,15 +171,16 @@ void RealtimeBridge::processAudio(const float* inL, const float* inR,
                     primed_ = false;
                 }
             } else {
+                if (!waiting && !everPrimed_) startupLate_.fetch_add(n);
                 std::fill_n(out.data(), count, 0.0f);
             }
         } else {
             output_.drain();
             primed_ = false;
-            std::fill_n(out.data(), count, 0.0f);
+            std::fill_n(out.data(), static_cast<size_t>(2 * n), 0.0f);
         }
         // Only the output consumer may read available(); publish a snapshot for the UI.
-        bufferedMs_.store(static_cast<float>(output_.available()) * 500.0f / sampleRate,
+        bufferedMs_.store(hostFrames > 0 ? static_cast<float>(output_.available()) * 500.0f / hostRate_.load() : 0.0f,
                           std::memory_order_relaxed);
         const float target = gain_.load(std::memory_order_relaxed);
         uint64_t clipped = 0;
@@ -152,9 +201,14 @@ void RealtimeBridge::processAudio(const float* inL, const float* inR,
 void RealtimeBridge::run(std::stop_token stop) {
     FrameRequest request;
     AudioFrame output{};
+    const size_t hostValues = 2ull * converter_->hostFrames();
+    // Inference-thread buffers only (one 40 ms host stereo frame each).
+    std::vector<float> hostInput(hostValues), hostOutput(hostValues);
     bool open = false;
+    uint64_t openIntent = 0;
     while (!stop.stop_requested()) {
-        if (!enabled_.load()) {
+        const auto requested = intent_.load();
+        if (!(requested & 1u) || (open && requested != openIntent)) {
             if (open) {
                 backend_->disconnect();
                 open = false;
@@ -165,22 +219,28 @@ void RealtimeBridge::run(std::stop_token stop) {
             std::this_thread::sleep_for(2ms);
             continue;
         }
+        const SessionStop cancel{stop, &intent_, requested};
         try {
             if (!open) {
                 state_ = State::connecting;
                 input_.drain();
                 setDetail("Connecting to local worker...");
-                backend_->connect(stop);
+                converter_->reset();
+                backend_->connect(cancel);
+                if (cancel.stop_requested()) throw std::runtime_error("Connection cancelled.");
                 open = true;
-                session_.fetch_add(1);
+                openIntent = requested;
+                // Flush queued samples from the previous connection before publishing.
+                input_.drain();
+                activeIntent_ = requested;
                 state_ = State::connected;
                 setDetail("Connected; waiting for processed audio.");
             }
-            if (input_.available() < frameValues || output_.free_space() < frameValues) {
+            if (input_.available() < hostValues || output_.free_space() < hostValues) {
                 std::this_thread::sleep_for(1ms);
                 continue;
             }
-            if (!input_.read(request.audio.data(), frameValues)) continue;
+            if (!input_.read(hostInput.data(), hostValues)) continue;
             request.controls = controls();
             // Preserve the original onset latch, advancing each pitch exactly once
             // for every inference frame. -1 masks, 0 off, 1 sustain, 2 onset.
@@ -191,7 +251,11 @@ void RealtimeBridge::run(std::stop_token stop) {
                     s == NOTE_IDLE ? 0 : s == NOTE_SUSTAIN ? 1 : 2;
             }
             const auto start = std::chrono::steady_clock::now();
-            backend_->process(request, output, stop);
+            converter_->toModel(hostInput.data(), request.audio.data());
+            backend_->process(request, output, cancel);
+            // Keep non-finite model samples out of the persistent SRC history.
+            for (auto& value : output) if (!std::isfinite(value)) value = 0.f;
+            converter_->fromModel(output.data(), hostOutput.data());
             const float elapsed = std::chrono::duration<float, std::milli>(
                 std::chrono::steady_clock::now() - start).count();
             maxFrameMs_.store(std::max(maxFrameMs_.load(), elapsed));
@@ -199,22 +263,30 @@ void RealtimeBridge::run(std::stop_token stop) {
             if (elapsed > 40.0f) late_.fetch_add(1);
             processed_.fetch_add(1);
             setDetail(backend_->description());
-            if (enabled_.load() && !stop.stop_requested()) {
+            if (!cancel.stop_requested()) {
                 float peak = 0.0f;
-                for (auto& value : output) {
+                for (auto& value : hostOutput) {
                     if (!std::isfinite(value)) value = 0.0f;
                     peak = std::max(peak, std::abs(value));
                 }
                 rawPeak_ = peak; // preserve over-range floats until AFTER volume gain
-                output_.write(output.data(), frameValues);
+                output_.write(hostOutput.data(), hostValues);
             }
         } catch (const std::exception& e) {
             backend_->disconnect();
             open = false;
-            enabled_ = false;
-            if (!stop.stop_requested()) {
-                setDetail(e.what());
-                state_ = State::failed;
+            if (cancel.stop_requested()) {
+                if (!stop.stop_requested()) {
+                    state_ = State::idle;
+                    setDetail("Disconnected.");
+                }
+            } else {
+                auto expected = requested;
+                // Do not erase a newer explicit reconnect command.
+                if (intent_.compare_exchange_strong(expected, (requested + 2u) & ~uint64_t{1})) {
+                    setDetail(e.what());
+                    state_ = State::failed;
+                }
             }
         }
     }

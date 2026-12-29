@@ -8,6 +8,8 @@
 #include <cmath>
 #include <stdexcept>
 #include <thread>
+#include <vector>
+#include <numbers>
 using namespace mrtwin;
 using namespace std::chrono_literals;
 
@@ -15,8 +17,8 @@ using namespace std::chrono_literals;
 
 class TestBackend : public InferenceBackend {
 public:
-    void connect(std::stop_token) override { connected = true; }
-    void process(const FrameRequest& req, AudioFrame& out, std::stop_token) override {
+    void connect(SessionStop) override { connected = true; }
+    void process(const FrameRequest& req, AudioFrame& out, SessionStop) override {
         out = req.audio;
         int state = req.notes[60];
         if (state == 2) sawOnset = true;
@@ -31,8 +33,8 @@ public:
 
 class OverRangeBackend : public InferenceBackend {
 public:
-    void connect(std::stop_token) override {}
-    void process(const FrameRequest&, AudioFrame& out, std::stop_token stop) override {
+    void connect(SessionStop) override {}
+    void process(const FrameRequest&, AudioFrame& out, SessionStop stop) override {
         if (++frames == 2) {
             while (!releaseSecond.load() && !stop.stop_requested()) std::this_thread::sleep_for(1ms);
         }
@@ -55,8 +57,129 @@ template<class F> bool waitFor(F condition) {
     return false;
 }
 
+class CancellationBackend final : public InferenceBackend {
+public:
+    void connect(SessionStop) override { ++connections; }
+    void process(const FrameRequest& request, AudioFrame& out, SessionStop cancel) override {
+        if (connections.load() == 1) {
+            started = true;
+            while (!cancel.stop_requested()) std::this_thread::sleep_for(1ms);
+            cancelled = true;
+            throw std::runtime_error("Cancelled");
+        }
+        out = request.audio;
+    }
+    std::string description() const override { return "cancel test"; }
+    void disconnect() noexcept override {}
+    std::atomic<int> connections{0};
+    std::atomic<bool> started{false}, cancelled{false};
+};
+
+void testCancellation() {
+    auto backend = std::make_unique<CancellationBackend>();
+    auto* observed = backend.get();
+    auto bridge = std::make_unique<RealtimeBridge>(std::move(backend));
+    bridge->prepare(48000);
+    bridge->setEnabled(true);
+    CHECK(waitFor([&] { return bridge->state() == RealtimeBridge::State::connected; }));
+    std::array<float, frameSamples> l{}, r{};
+    bridge->processAudio(nullptr, nullptr, l.data(), r.data(), frameSamples);
+    CHECK(waitFor([&] { return observed->started.load(); }));
+    // Re-enable before the old blocked call has completed.
+    bridge->setEnabled(false);
+    bridge->setEnabled(true);
+    CHECK(waitFor([&] { return observed->cancelled.load() && observed->connections.load() >= 2
+                             && bridge->state() == RealtimeBridge::State::connected; }));
+    CHECK(bridge->isEnabled());
+    bridge->setEnabled(false);
+    CHECK(waitFor([&] { return bridge->state() == RealtimeBridge::State::idle; }));
+    bridge->shutdown();
+}
+
+void testRateConverter(unsigned rate) {
+    RateConverter converter(rate);
+    const auto n = converter.hostFrames();
+    std::vector<float> host(2 * n, 0.f), returned(2 * n, 0.f);
+    AudioFrame model{};
+    for (unsigned frame = 0; frame < 50; ++frame) {
+        for (unsigned i = 0; i < n; ++i) {
+            host[2*i] = 0.4f;
+            host[2*i+1] = -0.2f;
+        }
+        converter.toModel(host.data(), model.data());
+        converter.fromModel(model.data(), returned.data());
+        if (frame > 1) {
+            CHECK(std::abs(returned[0] - 0.4f) < 0.005f);
+            CHECK(std::abs(returned[1] + 0.2f) < 0.005f);
+            CHECK(std::abs(returned.back() + 0.2f) < 0.005f);
+        }
+        if (rate == sampleRate) CHECK(returned == host);
+    }
+    CHECK((converter.filterLatencySamples() == 0) == (rate == sampleRate));
+    converter.reset();
+    std::fill(host.begin(), host.end(), 0.f);
+    converter.toModel(host.data(), model.data());
+    converter.fromModel(model.data(), returned.data());
+    CHECK(std::all_of(returned.begin(), returned.end(), [](float x) { return x == 0.f; }));
+}
+
+void testAliasing() {
+    RateConverter converter(96000);
+    std::vector<float> host(converter.hostFrames() * 2);
+    AudioFrame model{};
+    double sum = 0;
+    // A 32 kHz test signal lies outside the model's 24 kHz Nyquist band.
+    for (int frame = 0; frame < 4; ++frame) {
+        for (unsigned i = 0; i < converter.hostFrames(); ++i)
+            host[2*i] = host[2*i+1] = static_cast<float>(
+                std::sin(2 * std::numbers::pi * 32000 * i / 96000.0));
+        converter.toModel(host.data(), model.data());
+    }
+    for (float v : model) sum += v * v;
+    CHECK(std::sqrt(sum / model.size()) < 0.01);
+}
+
+void testHostRate(int rate) {
+    auto source = std::make_unique<TestBackend>();
+    auto bridge = std::make_unique<RealtimeBridge>(std::move(source));
+    bridge->prepare(rate);
+    CHECK(bridge->state() == RealtimeBridge::State::idle);
+    const int n = rate / 25;
+    CHECK(bridge->nominalLatencySamples() >= 3 * n);
+    bridge->setGain(1);
+    bridge->setEnabled(true);
+    CHECK(waitFor([&] { return bridge->state() == RealtimeBridge::State::connected; }));
+    std::vector<float> l(n), r(n);
+    bool heard = false;
+    for (int f = 0; f < 16; ++f) {
+        std::fill(l.begin(), l.end(), 0.4f);
+        std::fill(r.begin(), r.end(), -0.2f);
+        for (int pos = 0; pos < n;) {
+            const int count = std::min(n - pos, pos % 2 ? 511 : 127);
+            bridge->processAudio(l.data() + pos, r.data() + pos,
+                                 l.data() + pos, r.data() + pos, count);
+            pos += count;
+        }
+        if (f < 3) CHECK(std::all_of(l.begin(), l.end(), [](float x) { return x == 0.f; }));
+        if (f >= 3) heard |= l.back() > 0.3f && r.back() < -0.15f;
+        // Simulate a generously paced device without taking real wall-clock 40 ms.
+        std::this_thread::sleep_for(20ms);
+    }
+    CHECK(heard);
+    CHECK(bridge->droppedInputSamples() == 0);
+    CHECK(bridge->underruns() == 0);
+    CHECK(bridge->startupLateSamples() == 0);
+    CHECK(bridge->processedFrames() >= 12);
+    bridge->shutdown();
+}
+
 int main() {
     using namespace magentart::core;
+    for (unsigned rate : {16000u, 22050u, 44100u, 48000u, 88200u, 96000u, 176400u, 192000u})
+        testRateConverter(rate);
+    testAliasing();
+    testCancellation();
+    for (int rate : {44100, 48000, 96000, 192000}) testHostRate(rate);
     {
         RingBuffer b;
         b.set_virtual_capacity(8);
@@ -101,7 +224,7 @@ int main() {
     auto backend = std::make_unique<TestBackend>();
     auto* observed = backend.get();
     RealtimeBridge bridge(std::move(backend));
-    bridge.prepare(44100);
+    bridge.prepare(44117);
     CHECK(bridge.state() == RealtimeBridge::State::unsupportedRate);
     bridge.setEnabled(true);
     CHECK(!bridge.isEnabled());

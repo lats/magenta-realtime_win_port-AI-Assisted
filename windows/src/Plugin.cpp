@@ -3,16 +3,38 @@
 #include "RealtimeBridge.h"
 #include "SocketBackend.h"
 #include <atomic>
+#include <cmath>
 
 namespace mrtwin {
 class Editor;
 
-class Processor final : public juce::AudioProcessor {
+class Processor final : public juce::AudioProcessor, private juce::AsyncUpdater {
 public:
     Processor() : AudioProcessor(BusesProperties()
         .withInput("Input", juce::AudioChannelSet::stereo(), true)
         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-        bridge(std::make_unique<SocketBackend>()) {}
+        bridge(std::make_unique<SocketBackend>()),
+        parameters(*this, nullptr, "MRTParameters", createParameters()) {
+        temperatureParam = parameters.getRawParameterValue("temperature");
+        topKParam = parameters.getRawParameterValue("topK");
+        midiParam = parameters.getRawParameterValue("midi");
+        gainParam = parameters.getRawParameterValue("gain");
+    }
+    ~Processor() override { cancelPendingUpdate(); }
+    static juce::AudioProcessorValueTreeState::ParameterLayout createParameters() {
+        juce::AudioProcessorValueTreeState::ParameterLayout layout;
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{"temperature", 1}, "Temperature",
+            juce::NormalisableRange<float>(0.f, 3.f, 0.05f), 1.f));
+        layout.add(std::make_unique<juce::AudioParameterInt>(
+            juce::ParameterID{"topK", 1}, "Top K", 1, 1024, 40));
+        layout.add(std::make_unique<juce::AudioParameterBool>(
+            juce::ParameterID{"midi", 1}, "MRT2 MIDI conditioning", false));
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{"gain", 1}, "Volume",
+            juce::NormalisableRange<float>(0.f, 1.f, 0.01f), 0.7f));
+        return layout;
+    }
 
     const juce::String getName() const override { return "Magenta RealTime Windows"; }
     bool acceptsMidi() const override { return true; }
@@ -33,10 +55,25 @@ public:
             && (in == juce::AudioChannelSet::stereo() || in == juce::AudioChannelSet::mono()
                 || in.isDisabled());
     }
-    void prepareToPlay(double sr, int) override { bridge.prepare(sr); }
+    void prepareToPlay(double sr, int) override {
+        bridge.prepare(sr);
+        applyRealtimeParameters();
+        setLatencySamples(bridge.nominalLatencySamples());
+        offline.store(false);
+    }
     void releaseResources() override { bridge.shutdown(); }
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) override {
         juce::ScopedNoDenormals noDenormals;
+        applyRealtimeParameters(); // atomic parameter snapshots, no locks or allocations
+        const bool nonRealtime = isNonRealtime();
+        offline.store(nonRealtime);
+        if (nonRealtime) {
+            // The asynchronous live service cannot honour arbitrary-speed renders.
+            bridge.setEnabled(false);
+            buffer.clear();
+            midi.clear();
+            return;
+        }
         for (const auto metadata : midi) {
             if (metadata.numBytes > 3) continue; // Ignore SysEx without allocating a MidiMessage.
             const auto message = metadata.getMessage();
@@ -57,10 +94,10 @@ public:
         const auto c = bridge.controls();
         juce::ValueTree tree("MRTWindowsState");
         tree.setProperty("prompt", juce::String(c.prompt), nullptr);
-        tree.setProperty("temperature", c.temperature, nullptr);
-        tree.setProperty("topK", c.topK, nullptr);
-        tree.setProperty("midi", c.midi, nullptr);
-        tree.setProperty("gain", volume.load(), nullptr);
+        tree.setProperty("temperature", temperatureParam->load(), nullptr);
+        tree.setProperty("topK", static_cast<int>(topKParam->load()), nullptr);
+        tree.setProperty("midi", midiParam->load() >= 0.5f, nullptr);
+        tree.setProperty("gain", gainParam->load(), nullptr);
         tree.setProperty("prebufferFrames", bridge.prebufferFrames(), nullptr);
         juce::MemoryOutputStream stream(dest, false);
         tree.writeToStream(stream);
@@ -69,25 +106,50 @@ public:
         if (!data || bytes <= 0) return;
         const auto tree = juce::ValueTree::readFromData(data, static_cast<size_t>(bytes));
         if (!tree.hasType("MRTWindowsState")) return;
-        Controls c;
-        c.prompt = tree.getProperty("prompt", "").toString().toStdString();
-        c.temperature = static_cast<float>(tree.getProperty("temperature", 1.0));
-        c.topK = static_cast<int>(tree.getProperty("topK", 40));
-        c.midi = static_cast<bool>(tree.getProperty("midi", false));
-        bridge.setControls(c);
-        setVolume(static_cast<float>(tree.getProperty("gain", 0.7)));
+        // Keep previously saved MRTWindowsState sessions readable.
+        bridge.setPrompt(tree.getProperty("prompt", "").toString().toStdString());
+        restoreParameter("temperature", static_cast<float>(tree.getProperty("temperature", 1.0)), 1.f);
+        restoreParameter("topK", static_cast<float>(tree.getProperty("topK", 40)), 40.f);
+        restoreParameter("midi", static_cast<bool>(tree.getProperty("midi", false)) ? 1.f : 0.f, 0.f);
+        restoreParameter("gain", static_cast<float>(tree.getProperty("gain", 0.7)), 0.7f);
+        applyRealtimeParameters();
         bridge.setPrebufferFrames(static_cast<int>(tree.getProperty("prebufferFrames", 2)));
+        triggerAsyncUpdate();
     }
 
-    void setVolume(float v) { volume = juce::jlimit(0.0f, 1.0f, v); bridge.setGain(volume.load()); }
+    void setPrebuffer(int frames) {
+        bridge.setPrebufferFrames(frames);
+        setLatencySamples(bridge.nominalLatencySamples());
+    }
     RealtimeBridge bridge;
-    std::atomic<float> volume{0.7f};
+    juce::AudioProcessorValueTreeState parameters;
+    std::atomic<bool> offline{false};
+
+private:
+    void handleAsyncUpdate() override { setLatencySamples(bridge.nominalLatencySamples()); }
+    void applyRealtimeParameters() noexcept {
+        bridge.setRealtimeControls(temperatureParam->load(), static_cast<int>(topKParam->load()),
+                                   midiParam->load() >= 0.5f);
+        bridge.setGain(gainParam->load());
+    }
+    void restoreParameter(const char* id, float value, float fallback) {
+        if (auto* p = parameters.getParameter(id)) {
+            const auto& range = p->getNormalisableRange();
+            const auto adjusted = juce::jlimit(range.start, range.end,
+                                               std::isfinite(value) ? value : fallback);
+            p->setValueNotifyingHost(p->convertTo0to1(adjusted));
+        }
+    }
+    std::atomic<float>* temperatureParam = nullptr;
+    std::atomic<float>* topKParam = nullptr;
+    std::atomic<float>* midiParam = nullptr;
+    std::atomic<float>* gainParam = nullptr;
 };
 
 class Editor final : public juce::AudioProcessorEditor, private juce::Timer {
 public:
     explicit Editor(Processor& p) : AudioProcessorEditor(p), processor(p) {
-        setSize(600, 432);
+        setSize(620, 470);
         title.setText("Magenta RealTime · Windows", juce::dontSendNotification);
         title.setFont(juce::Font(juce::FontOptions(22.0f)));
         title.setColour(juce::Label::textColourId, juce::Colours::white);
@@ -95,6 +157,9 @@ public:
         promptLabel.setText("Style prompt", juce::dontSendNotification);
         addAndMakeVisible(promptLabel);
         addAndMakeVisible(prompt);
+        applyPromptButton.setButtonText("Apply");
+        applyPromptButton.setEnabled(false);
+        addAndMakeVisible(applyPromptButton);
         prompt.setInputRestrictions(1024);
         prompt.setTextToShowWhenEmpty("Describe an original musical style", juce::Colours::grey);
         setupSlider(temperature, temperatureLabel, "Temperature", 0.0, 3.0, 0.05);
@@ -104,7 +169,7 @@ public:
         prebuffer.addItem("1 frame (40 ms)", 1);
         prebuffer.addItem("2 frames (80 ms)", 2);
         prebuffer.setSelectedId(p.bridge.prebufferFrames(), juce::dontSendNotification);
-        prebuffer.onChange = [this] { processor.bridge.setPrebufferFrames(prebuffer.getSelectedId()); };
+        prebuffer.onChange = [this] { processor.setPrebuffer(prebuffer.getSelectedId()); };
         addAndMakeVisible(prebufferLabel);
         addAndMakeVisible(prebuffer);
         midi.setButtonText("MRT2 MIDI conditioning");
@@ -117,18 +182,23 @@ public:
         addAndMakeVisible(metrics);
         addAndMakeVisible(audioMetrics);
         addAndMakeVisible(loadMetrics);
+        addAndMakeVisible(latencyMetrics);
 
         const auto c = p.bridge.controls();
         prompt.setText(juce::String(c.prompt), false);
-        temperature.setValue(c.temperature, juce::dontSendNotification);
-        topK.setValue(c.topK, juce::dontSendNotification);
-        midi.setToggleState(c.midi, juce::dontSendNotification);
-        gain.setValue(p.volume.load(), juce::dontSendNotification);
-        prompt.onTextChange = [this] { apply(); };
-        temperature.onValueChange = [this] { apply(); };
-        topK.onValueChange = [this] { apply(); };
-        midi.onClick = [this] { apply(); };
-        gain.onValueChange = [this] { processor.setVolume(static_cast<float>(gain.getValue())); };
+        using APVTS = juce::AudioProcessorValueTreeState;
+        temperatureAttachment = std::make_unique<APVTS::SliderAttachment>(p.parameters, "temperature", temperature);
+        topKAttachment = std::make_unique<APVTS::SliderAttachment>(p.parameters, "topK", topK);
+        gainAttachment = std::make_unique<APVTS::SliderAttachment>(p.parameters, "gain", gain);
+        midiAttachment = std::make_unique<APVTS::ButtonAttachment>(p.parameters, "midi", midi);
+        prompt.onTextChange = [this] { promptDirty = true; applyPromptButton.setEnabled(true); };
+        const auto commitPrompt = [this] {
+            processor.bridge.setPrompt(prompt.getText().toStdString());
+            promptDirty = false;
+            applyPromptButton.setEnabled(false);
+        };
+        prompt.onReturnKey = commitPrompt;
+        applyPromptButton.onClick = commitPrompt;
         connect.onClick = [this] { processor.bridge.setEnabled(!processor.bridge.isEnabled()); };
         startTimerHz(5);
         timerCallback();
@@ -139,7 +209,10 @@ public:
         title.setBounds(r.removeFromTop(32));
         r.removeFromTop(8);
         promptLabel.setBounds(r.removeFromTop(22));
-        prompt.setBounds(r.removeFromTop(30));
+        auto promptRow = r.removeFromTop(30);
+        applyPromptButton.setBounds(promptRow.removeFromRight(80));
+        promptRow.removeFromRight(8);
+        prompt.setBounds(promptRow);
         r.removeFromTop(8);
         row(r, temperatureLabel, temperature);
         row(r, topKLabel, topK);
@@ -151,6 +224,7 @@ public:
         metrics.setBounds(r.removeFromTop(24));
         audioMetrics.setBounds(r.removeFromTop(24));
         loadMetrics.setBounds(r.removeFromTop(24));
+        latencyMetrics.setBounds(r.removeFromTop(24));
     }
 private:
     void setupSlider(juce::Slider& s, juce::Label& l, const char* name,
@@ -167,16 +241,18 @@ private:
         label.setBounds(line.removeFromLeft(124));
         control.setBounds(line);
     }
-    void apply() {
-        processor.bridge.setControls({prompt.getText().toStdString(),
-            static_cast<float>(temperature.getValue()), static_cast<int>(topK.getValue()), midi.getToggleState()});
-    }
     void timerCallback() override {
         auto& b = processor.bridge;
         connect.setButtonText(b.isEnabled() ? "Disconnect" : "Connect");
         connect.setEnabled(b.state() != RealtimeBridge::State::unsupportedRate
-                           && b.state() != RealtimeBridge::State::stopped);
-        status.setText(juce::String(b.statusDetail()), juce::dontSendNotification);
+                           && b.state() != RealtimeBridge::State::stopped && !processor.offline.load());
+        status.setText(processor.offline.load() ? juce::String("Offline render unsupported; use real-time capture.")
+                                               : juce::String(b.statusDetail()), juce::dontSendNotification);
+        prebuffer.setEnabled(!b.isEnabled());
+        if (!promptDirty && !prompt.hasKeyboardFocus(true)) {
+            const auto current = juce::String(b.controls().prompt);
+            if (prompt.getText() != current) prompt.setText(current, false);
+        }
         prebuffer.setSelectedId(b.prebufferFrames(), juce::dontSendNotification);
         metrics.setText("Frame: " + juce::String(b.lastFrameMs(), 1) + " ms  |  Underruns: "
             + juce::String(static_cast<juce::int64>(b.underruns())) + "  |  Dropped samples: "
@@ -187,14 +263,24 @@ private:
         loadMetrics.setText("Max frame: " + juce::String(b.maxFrameMs(), 1) + " ms  |  Late frames: "
             + juce::String(static_cast<juce::int64>(b.lateFrames())) + " / "
             + juce::String(static_cast<juce::int64>(b.processedFrames())), juce::dontSendNotification);
+        const float rate = b.hostSampleRate();
+        latencyMetrics.setText("Host: " + juce::String(rate / 1000.f, 1) + " kHz  |  Nominal latency: "
+            + juce::String(rate > 0 ? b.nominalLatencySamples() * 1000.f / rate : 0.f, 1)
+            + " ms  |  Start late: "
+            + juce::String(rate > 0 ? static_cast<float>(b.startupLateSamples()) * 1000.f / rate : 0.f, 1)
+            + " ms", juce::dontSendNotification);
     }
     Processor& processor;
-    juce::Label title, promptLabel, temperatureLabel, topKLabel, gainLabel, prebufferLabel, status, metrics, audioMetrics, loadMetrics;
+    juce::Label title, promptLabel, temperatureLabel, topKLabel, gainLabel, prebufferLabel, status, metrics, audioMetrics, loadMetrics, latencyMetrics;
     juce::ComboBox prebuffer;
     juce::TextEditor prompt;
     juce::Slider temperature, topK, gain;
     juce::ToggleButton midi;
-    juce::TextButton connect;
+    juce::TextButton connect, applyPromptButton;
+    bool promptDirty = false;
+    // Attachments are destroyed before their controls.
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> temperatureAttachment, topKAttachment, gainAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> midiAttachment;
 };
 
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor(*this); }

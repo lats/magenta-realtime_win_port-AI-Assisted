@@ -33,12 +33,14 @@
 namespace magentart {
 namespace core {
 
-class RingBuffer {
+template <size_t Capacity>
+class FixedRingBuffer {
 public:
     /// Maximum buffered samples (~4 model blocks). Must be a power of two.
-    static constexpr size_t kCapacity = 8192;
+    static constexpr size_t kCapacity = Capacity;
+    static_assert(Capacity >= 2048 && (Capacity & (Capacity - 1)) == 0);
 
-    RingBuffer() : buffer_{}, write_pos_(0), read_pos_(0), virtual_capacity_(2048) {}
+    FixedRingBuffer() : buffer_{}, write_pos_(0), read_pos_(0), virtual_capacity_(2048) {}
 
     /// Cap the effective capacity below `kCapacity`. Used to tune latency vs.
     /// back-pressure on the inference thread.
@@ -118,6 +120,9 @@ private:
     alignas(64) std::atomic<size_t> read_pos_;
     std::atomic<size_t> virtual_capacity_;
 };
+
+// Preserve the original capacity and API for the Apple host.
+class RingBuffer : public FixedRingBuffer<8192> {};
 
 }  // namespace core
 }  // namespace magentart

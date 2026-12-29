@@ -7,13 +7,34 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(MRT_BUILD_HOST "Build JUCE standalone and VST3" ON)
 set(MRT_JUCE_PATH "" CACHE PATH "Optional local JUCE checkout")
 
+# Only the standalone floating-point resampler from SpeexDSP is needed.
+# Use a project-specific symbol prefix and no system Speex installation.
+set(MRT_SPEEX_PATH "" CACHE PATH "Optional local SpeexDSP 1.2.1 source checkout")
+if(MRT_SPEEX_PATH)
+    set(mrt_speex_SOURCE_DIR "${MRT_SPEEX_PATH}")
+else()
+    include(FetchContent)
+    FetchContent_Declare(mrt_speex
+        GIT_REPOSITORY https://github.com/xiph/speexdsp.git
+        GIT_TAG 1b28a0f61bc31162979e1f26f3981fc3637095c8
+        SOURCE_SUBDIR no-cmake-project)
+    FetchContent_MakeAvailable(mrt_speex)
+endif()
+add_library(mrt_speexdsp STATIC "${mrt_speex_SOURCE_DIR}/libspeexdsp/resample.c")
+target_include_directories(mrt_speexdsp PUBLIC "${mrt_speex_SOURCE_DIR}/include/speex"
+    PRIVATE "${mrt_speex_SOURCE_DIR}/libspeexdsp")
+target_compile_definitions(mrt_speexdsp PUBLIC OUTSIDE_SPEEX RANDOM_PREFIX=mrtwin_speex
+    PRIVATE FLOATING_POINT)
+set_target_properties(mrt_speexdsp PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11 C_STANDARD_REQUIRED ON)
+
 find_package(Threads REQUIRED)
 add_library(mrt_portable STATIC
     src/RealtimeBridge.cpp
+    src/RateConverter.cpp
     ../core/src/midi_note_tracker.cpp)
 target_include_directories(mrt_portable PUBLIC
     src ../core/include ../core/src)
-target_link_libraries(mrt_portable PUBLIC Threads::Threads)
+target_link_libraries(mrt_portable PUBLIC Threads::Threads PRIVATE mrt_speexdsp)
 set_target_properties(mrt_portable PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MSVC)
     target_compile_options(mrt_portable PRIVATE /W4 /utf-8)
@@ -63,4 +84,16 @@ if(MRT_BUILD_HOST)
         juce::juce_audio_utils
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)
+    if(BUILD_TESTING)
+        add_executable(mrt_host_tests tests/host_tests.cpp)
+        target_link_libraries(mrt_host_tests PRIVATE MRTWindows juce::juce_audio_utils)
+        target_compile_definitions(mrt_host_tests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+        add_test(NAME mrt_host_tests COMMAND mrt_host_tests)
+    endif()
+    foreach(wrapper MRTWindows_Standalone MRTWindows_VST3)
+        add_custom_command(TARGET ${wrapper} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/speexdsp-COPYING.txt"
+                "$<TARGET_FILE_DIR:${wrapper}>/speexdsp-COPYING.txt")
+    endforeach()
 endif()

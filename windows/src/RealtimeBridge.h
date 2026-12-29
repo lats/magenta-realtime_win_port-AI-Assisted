@@ -2,6 +2,7 @@
 #pragma once
 
 #include "InferenceBackend.h"
+#include "RateConverter.h"
 #include <magentart/ring_buffer.h>
 #include "midi_note_tracker.h"
 #include <atomic>
@@ -23,13 +24,16 @@ public:
     void shutdown();
 
     void setEnabled(bool enabled) noexcept;
-    bool isEnabled() const noexcept { return enabled_.load(); }
+    bool isEnabled() const noexcept { return (intent_.load() & 1u) != 0; }
     State state() const noexcept { return state_.load(); }
     void setControls(Controls controls);
+    void setPrompt(std::string prompt);
+    // Audio-thread-safe parameter updates, no string copying or mutex.
+    void setRealtimeControls(float temperature, int topK, bool midi) noexcept;
     Controls controls() const;
     std::string statusDetail() const;
     void setGain(float gain) noexcept;
-    // Applied on the next prime/re-prime, not in the middle of buffered playback.
+    // Changing the requested buffer disconnects an active session.
     void setPrebufferFrames(int frames) noexcept;
     int prebufferFrames() const noexcept { return prebufferFrames_.load(); }
     void noteOn(int pitch) noexcept { notes_.noteOn(pitch); }
@@ -50,29 +54,44 @@ public:
     uint64_t clippedSamples() const noexcept { return clipped_.load(); }
     float rawPeak() const noexcept { return rawPeak_.load(); }
     float bufferedMs() const noexcept { return bufferedMs_.load(); }
+    int nominalLatencySamples() const noexcept {
+        return (prebufferFrames_.load() + 1) * hostFrameSamples_.load() + filterLatency_.load();
+    }
+    float hostSampleRate() const noexcept { return hostRate_.load(); }
+    uint64_t startupLateSamples() const noexcept { return startupLate_.load(); }
 
 private:
     void run(std::stop_token);
     void setDetail(std::string);
 
     std::unique_ptr<InferenceBackend> backend_;
-    magentart::core::RingBuffer input_, output_;
+    // Keep the original SPSC algorithm; scale capacity for two 192 kHz stereo frames.
+    using HostRing = magentart::core::FixedRingBuffer<32768>;
+    HostRing input_, output_;
+    std::unique_ptr<RateConverter> converter_;
+    std::atomic<int> hostFrameSamples_{frameSamples}, filterLatency_{0};
+    std::atomic<float> hostRate_{sampleRate};
+    float gainAlpha_ = 0.0020811647f;
     magentart::core::MidiNoteTracker notes_;
     std::jthread thread_;
     std::atomic<State> state_{State::stopped};
-    std::atomic<bool> enabled_{false};
-    std::atomic<uint64_t> session_{0};
+    // Low bit is connection intent; remaining bits are a monotonic request epoch.
+    std::atomic<uint64_t> intent_{0}, activeIntent_{0};
     std::atomic<uint64_t> underruns_{0}, dropped_{0};
-    std::atomic<uint64_t> processed_{0}, late_{0}, clipped_{0};
+    std::atomic<uint64_t> processed_{0}, late_{0}, clipped_{0}, startupLate_{0};
     std::atomic<float> frameMs_{0}, maxFrameMs_{0}, rawPeak_{0}, bufferedMs_{0};
     std::atomic<float> gain_{0.7f};
     std::atomic<int> prebufferFrames_{2};
     mutable std::mutex controlsMutex_, detailMutex_;
-    Controls controls_;
+    std::string prompt_;
+    std::atomic<float> temperature_{1.f};
+    std::atomic<int> topK_{40};
+    std::atomic<bool> midi_{false};
     std::string detail_;
     // Audio callback-only state.
     float smoothedGain_ = 0.0f;
-    bool primed_ = false;
+    bool primed_ = false, everPrimed_ = false;
+    int playoutWait_ = 0;
     uint64_t audioSession_ = 0;
 };
 }

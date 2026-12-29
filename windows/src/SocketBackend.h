@@ -7,8 +7,8 @@
 namespace mrtwin {
 class SocketBackend final : public InferenceBackend {
 public:
-    void connect(std::stop_token) override;
-    void process(const FrameRequest&, AudioFrame&, std::stop_token) override;
+    void connect(SessionStop) override;
+    void process(const FrameRequest&, AudioFrame&, SessionStop) override;
     std::string description() const override { return detail_; }
     void disconnect() noexcept override;
 private:

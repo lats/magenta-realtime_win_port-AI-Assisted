@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <stop_token>
 #include <string>
@@ -26,12 +27,23 @@ struct FrameRequest {
     Controls controls;
 };
 
+// A request epoch changes on disconnect/reconnect, independently of host shutdown.
+// Only read atomics; never call socket operations from the audio/UI thread.
+struct SessionStop {
+    std::stop_token lifetime;
+    const std::atomic<uint64_t>* intent = nullptr;
+    uint64_t expected = 0;
+    bool stop_requested() const noexcept {
+        return lifetime.stop_requested() || (intent && intent->load() != expected);
+    }
+};
+
 class InferenceBackend {
 public:
     virtual ~InferenceBackend() = default;
     // All calls occur on the inference thread, never the host callback.
-    virtual void connect(std::stop_token stop) = 0;
-    virtual void process(const FrameRequest&, AudioFrame&, std::stop_token stop) = 0;
+    virtual void connect(SessionStop stop) = 0;
+    virtual void process(const FrameRequest&, AudioFrame&, SessionStop stop) = 0;
     virtual std::string description() const = 0;
     virtual void disconnect() noexcept = 0;
 };

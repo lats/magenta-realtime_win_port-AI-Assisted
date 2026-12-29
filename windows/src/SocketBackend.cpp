@@ -16,7 +16,7 @@ static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 static_assert(std::endian::native == std::endian::little);
 
 void transfer(juce::StreamingSocket& socket, void* bytes, size_t size,
-              bool reading, std::stop_token stop, Clock::time_point deadline) {
+              bool reading, SessionStop stop, Clock::time_point deadline) {
     auto* ptr = static_cast<char*>(bytes);
     while (size) {
         if (stop.stop_requested()) throw std::runtime_error("Worker stopped.");
@@ -33,7 +33,7 @@ void transfer(juce::StreamingSocket& socket, void* bytes, size_t size,
 }
 }
 
-void SocketBackend::connect(std::stop_token stop) {
+void SocketBackend::connect(SessionStop stop) {
     disconnect();
     if (stop.stop_requested()) throw std::runtime_error("Worker stopped.");
     socket_ = std::make_unique<juce::StreamingSocket>();
@@ -43,7 +43,7 @@ void SocketBackend::connect(std::stop_token stop) {
     detail_ = "Connected";
 }
 
-void SocketBackend::process(const FrameRequest& req, AudioFrame& result, std::stop_token stop) {
+void SocketBackend::process(const FrameRequest& req, AudioFrame& result, SessionStop stop) {
     if (!socket_) throw std::runtime_error("No worker connection.");
     seq_ = (seq_ + 1) & 0x7fffffff;
     auto object = juce::var(new juce::DynamicObject());
