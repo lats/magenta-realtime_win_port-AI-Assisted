@@ -1,0 +1,22 @@
+{
+  "MRT_DATA_ROOT": ".",
+  "HF_HOME": "cache/huggingface",
+  "HF_HUB_CACHE": "cache/huggingface/hub",
+  "HUGGINGFACE_HUB_CACHE": "cache/huggingface/hub",
+  "HF_XET_CACHE": "cache/huggingface/xet",
+  "HF_ASSETS_CACHE": "cache/huggingface/assets",
+  "HF_MODULES_CACHE": "cache/huggingface/modules",
+  "TORCH_HOME": "cache/torch",
+  "TORCH_EXTENSIONS_DIR": "cache/torch-extensions",
+  "TORCHINDUCTOR_CACHE_DIR": "cache/torchinductor",
+  "TRITON_CACHE_DIR": "cache/triton",
+  "CUDA_CACHE_PATH": "cache/cuda",
+  "PIP_CACHE_DIR": "cache/pip",
+  "PYTHONPYCACHEPREFIX": "cache/pycache",
+  "PYTHONUSERBASE": "cache/python-user",
+  "XDG_CACHE_HOME": "cache",
+  "XDG_DATA_HOME": "data",
+  "TEMP": "temp",
+  "TMP": "temp",
+  "TMPDIR": "temp"
+}

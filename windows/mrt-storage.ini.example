@@ -1,0 +1,4 @@
+; The build/first launch creates mrt-storage.ini if it does not exist.
+; Edit that local file (not this example). Restart host/worker after editing.
+[storage]
+data_root = D:\MagentaRTWindows

@@ -69,22 +69,55 @@ you actually used. Conflicts and links abort migration without overwriting
 a destination. The script migrates project data, not unrelated/shared
 application caches or system files.
 
-Dot-source `use-storage.ps1` in each new PowerShell before downloads,
-worker/host launches, or tests; setup-worker.ps1 and build.ps1 also activate
-it themselves. It sets `$Assets`, `$MRT3Assets`, `$Style` and `$Py`, and routes
-known Hugging Face, Python, pip, CUDA, PyTorch and build temporary/cache
-locations to D: for that process and its children. Direct CUDA worker
-launches also enforce D: model/resource paths and configure its caches,
-with defaults for migrated MRT2 and raw MRT3 checkpoints. No global
-Windows environment variables are changed. The operating system, driver,
-DAW may still have their own default locations. The custom standalone app
-stores automatic device/plugin/window settings in
-`$env:MRT_DATA_ROOT\standalone\MagentaRTWindows.settings`, not AppData.
-Launch it from an activated PowerShell; it rejects a missing or non-D:
-data root. Choose D: for manually saved presets as well. The routing
-does not control unrelated system processes or
-third-party writes that ignore these environment variables. Use a D:
-plugin scan path if your DAW supports it; do not copy the bundle to C:.
+### Configurable storage (standalone, VST3 and command line)
+
+The build/first launch creates an untracked local configuration file,
+`windows/mrt-storage.ini`, if absent. It is never overwritten by builds
+or Git pulls. Edit it using the editor's **Edit storage INI** button or
+any text editor. For example:
+
+```ini
+[storage]
+data_root = D:\SoftTools\MagentaMST\MagentaRTWindows
+```
+
+Use an absolute D: path without quotes. By default the data directory is
+the same `MagentaRTWindows` sibling of the repository used before this
+change. The standalone and VST3 have the checkout's Windows directory
+compiled in; they automatically read the INI and locate
+`windows/.venv/Scripts/python.exe`. The standalone can now be
+double-clicked after a build, or loaded from a normal DAW launch, without
+first activating PowerShell. The local checkout and venv must remain at
+their build location; rebuild if you relocate the checkout. The binaries
+are not yet a self-contained installer.
+
+Existing explicit process environment overrides `MRT_DATA_ROOT` and
+`MRT_WINDOWS_DIR` still take precedence for development; `MRT_PYTHON`,
+if supplied, must match that checkout's venv. To use a newly edited INI,
+close the standalone/DAW and workers, then start them from Explorer or a
+fresh, unactivated shell. In a previously activated PowerShell, clear
+`$env:MRT_DATA_ROOT` before dot-sourcing again. Changing the INI creates
+the new D: folder/cache layout, but **does not move or delete existing
+checkpoints, settings or other data**. Copy/move needed data separately
+with all workers stopped, or keep the existing path.
+
+Dot-source `use-storage.ps1` for command-line downloads, manual worker
+launches and tests; setup-worker.ps1 and build.ps1 activate it themselves.
+It reads the same storage INI, sets `$Assets`, `$MRT3Assets`, `$Style`,
+`$Py` and routes known Hugging Face, Python, pip, CUDA, PyTorch and build
+temporary/cache locations to D:. The C++ host uses the identical
+`storage-layout.json` mapping baked into its binary. Standalone applies
+these only to its own process; VST3 supplies an explicit environment block
+to its managed worker without changing the parent DAW. Direct CUDA workers
+also enforce D: paths and configure the caches.
+
+The custom standalone stores device/plugin/window settings in
+`<data_root>\standalone\MagentaRTWindows.settings`, not AppData. Non-D:
+paths (including junctions that resolve outside D:) are rejected; choose D:
+for manually saved presets. No global environment or registry changes.
+This routing does not control unrelated OS/driver/DAW writes or
+third-party software ignoring the configured variables. Use a D: plugin
+scan path if supported by your DAW.
 
 ## 1. Prerequisites
 
@@ -115,10 +148,9 @@ windows/build/MRTWindows_artefacts/Release/Standalone/
 windows/build/MRTWindows_artefacts/Release/VST3/
 ```
 
-Launch the standalone from an activated PowerShell:
- 
+Launch the standalone directly from Explorer, or from any PowerShell:
+
 ```powershell
-. .\windows\scripts\use-storage.ps1
 & (Get-ChildItem .\windows\build\MRTWindows_artefacts\Release\Standalone -Filter *.exe | Select-Object -First 1).FullName
 ```
 
@@ -1089,10 +1121,11 @@ and a Copy Log Path action. External/manual mode remains the default
 and continues to use localhost:48329. Managed selection is session-only;
 opening a saved DAW project never launches Python automatically.
 
-1. Run `. .\windows\scripts\use-storage.ps1` in the host launch shell,
-   then launch the standalone or DAW from that shell. The script exposes
-   `MRT_WINDOWS_DIR` and `MRT_PYTHON` as process-scoped environment
-   variables; no global environment or registry changes.
+1. Launch the built standalone EXE or DAW normally. The host reads
+   `windows/mrt-storage.ini` and uses the compiled-in checkout and local
+   venv; no shell activation is required for managed workers. Use the
+   **Edit storage INI** button to change the D: data location; restart
+   the host after changing it.
 2. Stop manual CUDA workers before loading another model on an 8 GiB GPU.
 3. Choose managed Echo for the first audio test. Click Start Worker and
    wait for Ready, then Connect. No GPU packages are needed for Echo, but
@@ -1141,8 +1174,10 @@ ctest --test-dir windows/build-core -C Release --output-on-failure
 The GPU-free Python managed-worker test exercises an OS-selected port,
 readiness marker, echo exchange and timeline metrics. Windows CI also
 opts into a D:-only test venv and checks native managed-job launch,
-ownership lease, socket echo and stop when the checkout is on D:.
-The default local CTest run never starts a worker automatically.
+ownership lease, socket echo and stop when the checkout is on D:. The
+CI lifecycle test clears the inherited activation variables before launching
+the host, verifies the INI and D: path checks and confirms child environment
+isolation. The default local CTest run never starts a worker automatically.
 The Windows host test also instantiates the JUCE processor without an
 audio device or worker, checks reported latency and parameter-state
 round trips, and confirms disconnected/offline processing is silent.

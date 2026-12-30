@@ -73,7 +73,20 @@ if(MRT_BUILD_HOST)
         COPY_PLUGIN_AFTER_BUILD FALSE
         VST3_CATEGORIES Fx
         FORMATS Standalone VST3)
-    target_sources(MRTWindows PRIVATE src/Plugin.cpp src/SocketBackend.cpp src/WorkerProcess.cpp)
+    # Use the same storage layout as storage.py, compiled into the host.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/storage-layout.json")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/storage-layout.json" MRT_STORAGE_LAYOUT_JSON)
+    string(JSON MRT_STORAGE_COUNT LENGTH "${MRT_STORAGE_LAYOUT_JSON}")
+    math(EXPR MRT_STORAGE_LAST "${MRT_STORAGE_COUNT} - 1")
+    set(MRT_STORAGE_LAYOUT_CPP "")
+    foreach(i RANGE ${MRT_STORAGE_LAST})
+        string(JSON name MEMBER "${MRT_STORAGE_LAYOUT_JSON}" ${i})
+        string(JSON relative GET "${MRT_STORAGE_LAYOUT_JSON}" "${name}")
+        string(APPEND MRT_STORAGE_LAYOUT_CPP "    {L\"${name}\", L\"${relative}\"},\n")
+    endforeach()
+    configure_file(src/StorageDefaults.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/StorageDefaults.h" @ONLY)
+    target_sources(MRTWindows PRIVATE src/Plugin.cpp src/SocketBackend.cpp src/WorkerProcess.cpp src/StoragePaths.cpp)
+    target_include_directories(MRTWindows PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     # Replace JUCE's default AppData settings location with an explicit D: path.
     target_sources(MRTWindows_Standalone PRIVATE src/StandaloneApp.cpp)
     if(MSVC)

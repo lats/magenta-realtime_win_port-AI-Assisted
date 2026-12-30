@@ -11,9 +11,13 @@ import sys
 WINDOWS_DIR = Path(__file__).resolve().parent
 
 
+def is_d_drive(path):
+    return path.drive.lower() in ("d:", r"\\?\d:")
+
+
 def require_d_drive(path):
     """The caller supplies an absolute, resolved Windows path."""
-    if path.drive.lower() != "d:":
+    if not is_d_drive(path):
         raise ValueError(f"Project storage must be on D:, not {path}")
     return path
 
@@ -22,36 +26,71 @@ def d_path(path):
     return require_d_drive(Path(path).expanduser().resolve())
 
 
+INI_NAME = "mrt-storage.ini"
+
+
+def parse_storage_ini(text):
+    """One section and one key; same format as the native Windows host."""
+    section = False
+    value = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.lower() == "[storage]" and not section:
+            section = True
+            continue
+        key, sep, candidate = line.partition("=")
+        if not section or value is not None or not sep or key.strip().lower() != "data_root":
+            raise ValueError("Expected [storage] and a single data_root in mrt-storage.ini")
+        value = candidate.strip()
+        if not value:
+            raise ValueError("Empty data_root in mrt-storage.ini")
+    if value is None:
+        raise ValueError("Missing data_root in mrt-storage.ini")
+    return value
+
+
+def ini_path():
+    path = WINDOWS_DIR / INI_NAME
+    d_path(path)
+    if path.is_symlink() or path.is_junction() or (path.exists() and not path.is_file()):
+        raise ValueError("mrt-storage.ini must be an ordinary file on D:")
+    return path
+
+
 def data_root():
     d_path(WINDOWS_DIR)
-    return d_path(os.environ.get("MRT_DATA_ROOT", WINDOWS_DIR.parent.parent / "MagentaRTWindows"))
+    config = ini_path()
+    proposed = os.environ.get("MRT_DATA_ROOT") or None
+    if proposed is None and config.exists():
+        if not config.is_file() or config.stat().st_size > 16384:
+            raise ValueError("Invalid mrt-storage.ini file")
+        proposed = parse_storage_ini(config.read_text(encoding="utf-8-sig"))
+    if proposed is None:
+        proposed = WINDOWS_DIR.parent.parent / "MagentaRTWindows"
+    path = Path(proposed).expanduser()
+    if not path.is_absolute() or not is_d_drive(path):
+        raise ValueError("Project storage must be an absolute D: path")
+    return d_path(path)
+
+
+def ensure_ini(root):
+    # Exclusive creation, never overwrite a user's selected root.
+    config = ini_path()
+    try:
+        with config.open("x", encoding="utf-8") as handle:
+            handle.write("; Project storage must be an absolute D: path. Restart the host after editing.\n"
+                         "[storage]\ndata_root = " + str(root) + "\n")
+    except FileExistsError:
+        pass
 
 
 def storage_environment(root):
-    """Map known third-party caches and temporary files, without global settings."""
-    variables = {
-        "MRT_DATA_ROOT": root,
-        "HF_HOME": root / "cache" / "huggingface",
-        "HF_HUB_CACHE": root / "cache" / "huggingface" / "hub",
-        "HUGGINGFACE_HUB_CACHE": root / "cache" / "huggingface" / "hub",
-        "HF_XET_CACHE": root / "cache" / "huggingface" / "xet",
-        "HF_ASSETS_CACHE": root / "cache" / "huggingface" / "assets",
-        "HF_MODULES_CACHE": root / "cache" / "huggingface" / "modules",
-        "TORCH_HOME": root / "cache" / "torch",
-        "TORCH_EXTENSIONS_DIR": root / "cache" / "torch-extensions",
-        "TORCHINDUCTOR_CACHE_DIR": root / "cache" / "torchinductor",
-        "TRITON_CACHE_DIR": root / "cache" / "triton",
-        "CUDA_CACHE_PATH": root / "cache" / "cuda",
-        "PIP_CACHE_DIR": root / "cache" / "pip",
-        "PYTHONPYCACHEPREFIX": root / "cache" / "pycache",
-        "PYTHONUSERBASE": root / "cache" / "python-user",
-        "XDG_CACHE_HOME": root / "cache",
-        "XDG_DATA_HOME": root / "data",
-        "TEMP": root / "temp",
-        "TMP": root / "temp",
-        "TMPDIR": root / "temp",
-    }
-    return {name: str(path) for name, path in variables.items()}
+    """Shared routing manifest is also compiled into the native Windows host."""
+    layout = json.loads((WINDOWS_DIR / "storage-layout.json").read_text(encoding="utf-8"))
+    return {name: str(root if relative == "." else root / relative)
+            for name, relative in layout.items()}
 
 
 def configure_storage():
@@ -63,6 +102,8 @@ def configure_storage():
         d_path(path)
     for path in set(values.values()):
         Path(path).mkdir(parents=True, exist_ok=True)
+        d_path(path)
+    ensure_ini(root)
     os.environ.update(values)
     return root, values
 

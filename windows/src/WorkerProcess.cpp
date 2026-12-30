@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "WorkerProcess.h"
+#include "StoragePaths.h"
 #include <filesystem>
 #include <stdexcept>
 #include <vector>
@@ -42,30 +43,6 @@ private:
 [[noreturn]] void winError(const char* what) {
     const auto error = GetLastError();
     throw std::runtime_error(std::string(what) + " (Windows error " + std::to_string(error) + ")");
-}
-
-bool onD(const fs::path& p) {
-    const auto raw = p.wstring();
-    constexpr wchar_t slash = L'\\';
-    const size_t start = raw.size() >= 4 && raw[0] == slash && raw[1] == slash
-        && raw[2] == L'?' && raw[3] == slash ? 4 : 0;
-    return raw.size() >= start + 3 && (raw[start] == L'D' || raw[start] == L'd')
-        && raw[start+1] == L':' && (raw[start+2] == slash || raw[start+2] == L'/');
-}
-
-fs::path verifiedD(const fs::path& path) {
-    if (!path.is_absolute() || !onD(path))
-        throw std::runtime_error("Managed worker requires absolute D: project paths.");
-    const auto resolved = fs::canonical(path);
-    if (!onD(resolved)) throw std::runtime_error("Project path resolves outside D:.");
-    return resolved;
-}
-
-fs::path envPath(const char* name) {
-    const auto value = juce::SystemStats::getEnvironmentVariable(name, {});
-    if (value.isEmpty())
-        throw std::runtime_error("Launch the host or DAW from PowerShell after use-storage.ps1.");
-    return verifiedD(fs::path(value.toWideCharPointer()));
 }
 
 // Quote for the Windows C runtime argv parser, not the shell.
@@ -198,18 +175,18 @@ void WorkerProcess::start(Profile profile) {
     impl_->marker.clear();
     try {
         const auto args = profileArgs(profile);
-        const auto root = envPath("MRT_DATA_ROOT");
-        const auto windowsDir = envPath("MRT_WINDOWS_DIR");
-        // Always insist on this checkout's activated venv, not an arbitrary executable.
-        const auto python = verifiedD(windowsDir / ".venv" / "Scripts" / "python.exe");
-        if (envPath("MRT_PYTHON") != python)
-            throw std::runtime_error("Activated Python does not match this checkout's D: venv.");
+        const auto storage = StoragePaths::resolve();
+        const auto& root = storage.root;
+        const auto& windowsDir = storage.windowsDir;
+        const auto python = storage.python();
         const auto script = verifiedD(windowsDir / "worker.py");
         if (!fs::is_regular_file(python) || !fs::is_regular_file(script))
             throw std::runtime_error("Missing worker.py or D: venv; run setup-worker.ps1.");
         const auto proposed = root / "worker-logs";
-        if (!onD(fs::weakly_canonical(proposed)))
-            throw std::runtime_error("Worker log folder resolves outside D:.");
+        verifiedD(proposed, false);
+        // Explicit environment block for the child; do not change the DAW's
+        // own TEMP/cache environment when this processor is used as a VST3.
+        auto childEnv = storage.childEnvironment();
         fs::create_directories(proposed);
         const auto folder = verifiedD(proposed);
         const auto id = juce::Uuid().toString().toStdString();
@@ -262,8 +239,8 @@ void WorkerProcess::start(Profile profile) {
         startup.lpAttributeList = inherited.get();
         PROCESS_INFORMATION process{};
         if (!CreateProcessW(python.c_str(), command.data(), nullptr, nullptr, TRUE,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
-                nullptr, windowsDir.c_str(), &startup.StartupInfo, &process))
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                childEnv.data(), windowsDir.c_str(), &startup.StartupInfo, &process))
             winError("Could not start Python");
         impl_->process = Handle(process.hProcess);
         Handle thread(process.hThread);

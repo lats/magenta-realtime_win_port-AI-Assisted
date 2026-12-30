@@ -3,8 +3,10 @@
 #include "RealtimeBridge.h"
 #include "SocketBackend.h"
 #include "WorkerProcess.h"
+#include "StoragePaths.h"
 #include <atomic>
 #include <cmath>
+#include <stdexcept>
 
 namespace mrtwin {
 class Editor;
@@ -299,6 +301,23 @@ public:
         addAndMakeVisible(midi);
         connect.setButtonText("Connect");
         addAndMakeVisible(connect);
+        editStorage.setButtonText("Edit storage INI");
+        editStorage.onClick = [] {
+            try {
+                const auto path = StoragePaths::configurationFile();
+                if (!std::filesystem::exists(path))
+                    StoragePaths::resolve().prepareEnvironment();
+                const juce::File file(juce::String(path.wstring().c_str()));
+                if (!file.startAsProcess()) {
+                    juce::SystemClipboard::copyTextToClipboard(file.getFullPathName());
+                    throw std::runtime_error("Could not open INI; its path was copied to the clipboard.");
+                }
+            } catch (const std::exception& e) {
+                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                                      "Storage settings", juce::String(e.what()));
+            }
+        };
+        addAndMakeVisible(editStorage);
         status.setJustificationType(juce::Justification::centredLeft);
         status.setMinimumHorizontalScale(0.75f);
         addAndMakeVisible(status);
@@ -366,7 +385,9 @@ public:
         gate.setBounds(r.removeFromTop(30));
         row(r, gateDbLabel, gateDb);
         inputLevel.setBounds(r.removeFromTop(26));
-        connect.setBounds(r.removeFromTop(32).removeFromLeft(130));
+        auto connectionRow = r.removeFromTop(32);
+        connect.setBounds(connectionRow.removeFromLeft(130));
+        editStorage.setBounds(connectionRow.removeFromRight(160));
         status.setBounds(r.removeFromTop(28));
         metrics.setBounds(r.removeFromTop(24));
         audioMetrics.setBounds(r.removeFromTop(24));
@@ -439,7 +460,7 @@ private:
     juce::TextEditor prompt;
     juce::Slider temperature, topK, gain, audioCfg, gateDb;
     juce::ToggleButton midi, gate, inputStyle;
-    juce::TextButton connect, applyPromptButton, workerButton, copyLogPath;
+    juce::TextButton connect, applyPromptButton, workerButton, copyLogPath, editStorage;
     bool promptDirty = false;
     // Attachments are destroyed before their controls.
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> temperatureAttachment, topKAttachment, gainAttachment;

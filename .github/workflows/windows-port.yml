@@ -39,18 +39,27 @@ jobs:
             exit 0
           }
           $env:MRT_DATA_ROOT = Join-Path (Get-Location).Path 'build-windows/managed-test-data'
+          $env:MRT_TEST_EXPECT_ROOT = $env:MRT_DATA_ROOT
           $values = python -B windows/storage.py env | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Storage activation failed' }
+          $original = @{}
           foreach ($entry in $values.PSObject.Properties) {
+            $original[$entry.Name] = [Environment]::GetEnvironmentVariable($entry.Name, 'Process')
             [Environment]::SetEnvironmentVariable($entry.Name, [string]$entry.Value, 'Process')
           }
           python -B -m venv --without-pip windows/.venv
           if ($LASTEXITCODE -ne 0) { throw 'Could not create the test venv' }
-          $env:MRT_WINDOWS_DIR = (Resolve-Path windows).Path
-          $env:MRT_PYTHON = (Resolve-Path windows/.venv/Scripts/python.exe).Path
+          # Undo shell activation. The managed worker must use compiled checkout
+          # defaults and the INI that storage.py created, not inherited paths.
+          foreach ($entry in $values.PSObject.Properties) {
+            [Environment]::SetEnvironmentVariable($entry.Name, $original[$entry.Name], 'Process')
+          }
+          foreach ($name in @('MRT_DATA_ROOT', 'MRT_WINDOWS_DIR', 'MRT_PYTHON')) {
+            [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+          }
           $env:MRT_TEST_MANAGED_WORKER = '1'
           ctest --test-dir build-windows -C Release -R '^mrt_host_tests$' --output-on-failure
           if ($LASTEXITCODE -ne 0) {
-            Get-ChildItem (Join-Path $env:MRT_DATA_ROOT 'worker-logs') -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName }
+            Get-ChildItem (Join-Path $env:MRT_TEST_EXPECT_ROOT 'worker-logs') -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName }
             exit 1
           }
