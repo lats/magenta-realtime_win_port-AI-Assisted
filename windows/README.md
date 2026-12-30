@@ -1,4 +1,4 @@
-# Windows port — development milestone 1
+# Windows port — development guide
 
 Native Windows x64 JUCE standalone and VST3 host, with the Magenta RealTime
 PyTorch implementation in a separate local Python process. This is not a
@@ -29,10 +29,11 @@ functional `step_f` API, caching style/note conditioning until it changes.
 The original overlap-save `generate(..., frames=1, state=...)` path remains
 available via `--mrt2-mode reference`. The incremental codec has one frame
 of lookahead; the reference path's first three frames may be silent. MRT3 uses `A2AEngine.process` with a 40 ms audio input frame and
-persistent engine state. Both use bfloat16 CUDA; MRT3 tries CUDA graph
-capture and falls back to eager execution if possible. A fatal CUDA error can
-still require restarting the worker. MRT2 currently uses eager inference
-(no Triton, AOTI or torch.compile). Changing text embeds the prompt on CPU
+persistent engine state. BF16 CUDA is the baseline; MRT2 captures its incremental Depthformer after
+eager cache warmup, while MRT3 supports CUDA graphs for multiple stages
+and optional experimental FP8 projections. Unsupported or failed graph
+captures can fall back to eager execution where possible. A fatal CUDA error
+can still require restarting the worker. Changing text embeds the prompt on CPU
 and can interrupt real-time delivery.
 
 Pinned [SpeexDSP 1.2.1](https://github.com/xiph/speexdsp/tree/1b28a0f61bc31162979e1f26f3981fc3637095c8):
@@ -127,7 +128,8 @@ scan path if supported by your DAW.
 - Sufficient disk space for model weights, PyTorch and build products.
   32 GB system RAM is the intended development target; available VRAM and
   GPU performance depend on the specific RTX card and other applications.
-  Real-time performance and minimum VRAM have not been measured on Windows.
+  The RTX 4060 (8 GB) is the measured development GPU; see the performance
+  sections below. Minimum VRAM and performance on other devices are not established.
 
 Run from repository root in PowerShell:
 
@@ -191,8 +193,8 @@ instance cannot independently stream until the first disconnects.
 This clones the fork at the pinned revision and installs PyTorch 2.8.0
 from the CUDA 12.8 wheel index and its minimal supporting Python packages.
 It deliberately does not install the inherited JAX, TFLite, MLX or Linux-only
-CLI stack. The script verifies CUDA visibility. The dependency selection
-has been source-audited but not installed or executed on a Windows machine.
+CLI stack. The script verifies CUDA visibility. The PyTorch 2.8.0 + CUDA 12.8 stack has been used for functional Windows
+MRT2/MRT3 streaming tests and RTX 4060 benchmarks.
 
 ## 4. Download weights separately
 
@@ -211,9 +213,11 @@ do not substitute arbitrary pickle or remote Python code.
 & $Py -c "from huggingface_hub import hf_hub_download; [hf_hub_download('magenta-torch/magenta-rt-musiccoca-torch', f, local_dir=r'$Style') for f in ['text_encoder.pt','quantizer.pt','spm.model']]"
 ```
 
-These paths are inferred from the pinned fork's actual loader and download
-code; remote availability, access terms and hashes are not verified in
-this milestone. A blank prompt works without MusicCoCa.
+These paths follow the pinned fork's actual loader and download code.
+MRT2 Small/Base and MRT3 checkpoints have been loaded on the test PC;
+review model access terms and verify checkpoint integrity separately.
+The MRT2 Small example below pins a revision and checksum. A blank prompt
+works without MusicCoCa.
 
 ## 5. Model sessions
 
@@ -1189,8 +1193,10 @@ SPSC wrap/ordering under concurrency, original MIDI
 onset/release latching, unsupported sample rate, worker connect/disconnect,
 in-place stereo output, and basic input/output handling. Python tests cover
 echo, fragmented TCP reads, malformed metadata, and truncated frames.
-The C++ portable tests and Python protocol tests passed on Linux, and the
-first GitHub Actions MSVC build (Standalone and VST3) and core tests passed.
+The C++ portable tests and Python protocol tests passed on Linux, and
+GitHub Actions MSVC builds (Standalone and VST3) and core/host tests passed.
+The latest INI-based managed-worker lifecycle check remains under validation;
+consult the [Windows workflow status](https://github.com/lats/magenta-realtime_win_port-AI-Assisted/actions/workflows/windows-port.yml) before relying on direct launch.
 Windows CUDA inference (MRT2 Small/Base and MRT3), sustained MRT2
 Small and a prior paced FP8 MRT3 configuration are validated on the RTX 4060.
 The native-batch decoder passes the short timing test, but sustained
@@ -1199,10 +1205,11 @@ loading, real-time Base and end-to-end audio latency remain to be validated.
 
 ## Remaining steps toward full function
 
-1. Compile/test under MSVC, validate WASAPI/ASIO support and VST3 host scanning.
-2. Validate MRT2-small, then MRT2-base and MRT3 on real RTX hardware. Benchmark
-   p50/p95/p99 frame time against the 40 ms budget, VRAM, startup cost and
-   long sessions; optimize MRT2 streaming and bounded cache/history management.
+1. Maintain the successful MSVC build; validate INI-based direct launch,
+   WASAPI/ASIO support and VST3 host scanning.
+2. Extend the existing RTX 4060 MRT2 Small/Base and MRT3 benchmarks to longer
+   sessions and additional hardware. Optimize MRT2 Base and MRT3's sustained
+   deadline behavior, track VRAM and startup cost, and validate acoustic quality.
 3. Verify the implemented rate conversion, nominal PDC and live automation
    across Windows devices and DAWs. Add sample-accurate transport behavior,
    measured/model-specific latency and deadline-aligned underrun recovery.

@@ -1,151 +1,125 @@
-# Magenta RealTime
+# Magenta RealTime — Windows Port (AI-Assisted)
 
-[![CLI Tests](https://github.com/magenta/magenta-realtime/actions/workflows/cli_tests.yml/badge.svg)](https://github.com/magenta/magenta-realtime/actions/workflows/cli_tests.yml)
+[![Windows port build](https://github.com/lats/magenta-realtime_win_port-AI-Assisted/actions/workflows/windows-port.yml/badge.svg?branch=windows-juce-port)](https://github.com/lats/magenta-realtime_win_port-AI-Assisted/actions/workflows/windows-port.yml)
 
-> [!NOTE]
-> **Pre-built Apps & Plugins: [MRT2](https://magenta.withgoogle.com/mrt2) and [MRT3](https://magenta.withgoogle.com/mrt3).**
+**An unofficial, AI-assisted Windows port of Google's [Magenta RealTime](https://github.com/magenta/magenta-realtime), targeting NVIDIA GPUs and native Windows audio applications.**
 
-Magenta RealTime is a family of open-weights models for real-time music generation:
-Magenta RealTime 2 (MRT2) is steered by text, audio prompts, and MIDI, and Magenta RealTime 3 (MRT3)
-generates an accompaniment for an input track. See [MODEL.md](MODEL.md) for the model cards. 
+This community fork aims to bring Magenta RealTime 2 (MRT2) and Magenta RealTime 3 (MRT3) to Windows as a standalone application and VST3 effect, retaining portable algorithms and real-time design concepts from the upstream C++ engine while replacing the Apple-specific host and inference layers.
 
-This project contains:
-* Open-weights models ([MRT2](https://huggingface.co/google/magenta-realtime-2), [MRT3](https://huggingface.co/google/magenta-realtime-3))
-* A [Python library](docs/inference.md) `magenta-rt` for inference with JAX and MLX backends
-* A [C++ inference engine](core/README.md) `magentart::core` for efficient streaming audio generation on Apple Silicon MacBooks
-* A suite of [example applications](examples/README.md) built on the inference engine.
+The port is developed with AI assistance, with human direction, hardware testing and iterative performance measurements. It is **not an official Google or Magenta release**, and is not yet a production-ready replacement for the upstream macOS applications. AI-assisted changes and experimental optimizations require review and real-world testing.
 
-Use this project to run inference, build a DAW plugin, or embed the model into new applications of your imagination.
-Future updates will support supervised fine-tuning.
+> [!IMPORTANT]
+> Windows development is on the [**windows-juce-port**](https://github.com/lats/magenta-realtime_win_port-AI-Assisted/tree/windows-juce-port) branch. The default main branch retains the original upstream codebase and serves as the project landing page; it does not contain the Windows implementation. Use the development branch for Windows builds.
 
-📖 **Full documentation:** https://magenta.github.io/magenta-realtime/
-(or build it locally — see [`docs/README.md`](docs/README.md)).
+## What this fork changes
 
-> [!NOTE]
-> **Looking for Magenta RealTime v1?** The original model and code have been moved to the [`v1_legacy`](https://github.com/magenta/magenta-realtime/tree/v1_legacy) branch.
+| Upstream | Windows port |
+| --- | --- |
+| Apple-specific application and AUv3 hosting | JUCE 8 native Windows x64 standalone and VST3 effect with MIDI input |
+| MLX / Apple Silicon inference engine | [PyTorch fork](https://github.com/multimodalart/magenta-realtime-torch), NVIDIA CUDA inference in a separate Python worker |
+| Native Apple audio facilities | JUCE device/DAW integration and SpeexDSP stereo sample-rate conversion |
+| Real-time streaming concepts | Portable C++ SPSC ring buffer, MIDI onset tracking and asynchronous inference retained |
+| Model/resource storage | Configurable local INI; project storage deliberately restricted to D: during this development phase |
 
-## Repo Highlights
+The native host exchanges fixed 40 ms stereo audio frames (48 kHz) with a local inference process over TCP loopback. Network operations, resampling and inference run outside the real-time audio callback. CUDA graphs and incremental streaming are used to reduce inference overhead; selected MRT3 modes also use experimental FP8 weight and activation quantization.
 
-- `magenta_rt/` — Python inference library (JAX / MLX backends).
-- `core/` — C++ inference library (`magentart::core`).
-- `examples/hello_a2a/` — an app for live audio-to-audio accompaniment (MRT3).
-- `examples/mrt2/auv3/` — All-in-one AUv3 plugin for DAWs (MRT2).
-- `examples/mrt2/standalone/` — All-in-one standalone macOS app (MRT2).
-- `examples/jam/` — App for exploring note control (MRT2).
-- `examples/collider/` — App for exploring prompt space (MRT2).
-- `examples/python/` — Python audio-to-audio examples: `a2a_file_to_file.py` and `a2a_live.py` (MRT3).
-- `notebooks/` — `mrt2_inference_demo.ipynb` and `mrt3_inference_demo.ipynb` for trying the Python API.
+## Model support and measured performance
 
-## Hardware requirements
+- **MRT2 Small** (230M parameters): style- and MIDI-conditioned generation; the recommended first model for real-time testing.
+- **MRT2 Base** (2.4B parameters): functionally working in the CUDA worker, but not real-time on the tested RTX 4060.
+- **MRT3 Base** (2.3B parameters): audio-conditioned accompaniment generation; BF16 is functional, and FP8 is an approximate experimental path for approaching real-time on the 8 GB test GPU.
 
-**Real-time streaming** requires **Apple Silicon** (M-series). We offer three models so far:
+These are measured **worker round-trip frame times**, not end-to-end DAW/audio-device latency. Hardware: RTX 4060 8 GB, 32 GB system RAM target, PyTorch 2.8.0 + CUDA 12.8. Frame deadline: 40 ms.
 
-- **`mrt2_small`** (230M parameters) — MIDI model, runs real-time on any Apple Silicon Mac, including Air models.
-- **`mrt2_base`** (2.4B parameters) — MIDI model, higher quality; requires a Pro/Max chip for real-time streaming.
-- **`mrt3_base`** (2.3B parameters) — A2A model, higher quality; requires a Pro/Max chip for real-time streaming.
+| Configuration | Test | Mean | p95 | Frames over 40 ms | Status |
+| --- | --- | ---: | ---: | ---: | --- |
+| MRT2 Small, streaming CUDA graph | 1,500 paced frames | 17.073 ms | 18.249 ms | 0 | Sustained worker test passed |
+| MRT2 Base, streaming CUDA graph | 100 unpaced frames | 63.279 ms | 64.057 ms | 100 | Functional; misses real-time budget |
+| MRT3 BF16, fused depth QKV + graphs | 100 unpaced frames | 47.253 ms | 49.602 ms | 100 | Functional; misses real-time budget |
+| MRT3 FP8 temporal-depth, reference streaming decoder | 1,500 paced frames | 38.053 ms | 38.713 ms | 15 | Near real-time; limited headroom |
+| MRT3 FP8 temporal-depth, native-batch decoder | 1,500 paced frames | 37.534 ms | 41.704 ms | 230 | Experimental; bursty deadline misses |
 
-The table below shows which devices support **real-time streaming** (generating audio faster than playback):
+FP8 changes numerical behavior and generated tokens. Startup numerical checks do **not** establish equivalent acoustic quality, and passing a p95 timing gate does not establish glitch-free playback. These results are from one development PC; there is no general GPU compatibility or performance guarantee. For configurations, raw benchmarks and test interpretation, see the [Windows development guide](https://github.com/lats/magenta-realtime_win_port-AI-Assisted/blob/windows-juce-port/windows/README.md).
 
-| Device | `mrt2_small` (230M) | `mrt2_base` (2.4B) | `mrt3_base` (2.3B) |
-|---|---|---|---|
-| M5 Max | ✅ | ✅ | ✅ |
-| M3 Max | ✅ | ✅ | ✅ |
-| M2 Max | ✅ | ✅ | ✅ |
-| M4 Pro | ✅ | ✅ | ✅ |
-| M2 Pro | ✅ | ❌ | ❌ |
-| M1 Pro | ✅ | ❌ | ❌ |
-| M4 Air | ✅ | ❌ | ❌ |
-| M3 Air | ✅ | ❌ | ❌ |
-| M1 Air | ✅ | ❌ | ❌ |
+## Current implementation status
 
-> **Note:** All models can also run **offline (non-real-time) inference** on any Apple Silicon Mac or NVIDIA GPU via the Python library. See more details on [`docs/models.md`](docs/models.md).
+- Standalone and VST3 targets compile under MSVC; the host and portable C++ tests have passed.
+- MRT2 and MRT3 CUDA workers have completed functional streaming tests on Windows.
+- Native managed-worker launch, cleanup and echo transport have been implemented. The new INI-based direct-launch lifecycle is still being validated in Windows CI.
+- Input gating, MIDI and style prompts, stream diagnostics, nominal latency reporting and experimental MRT2 input-style capture are implemented; live device/DAW behavior still needs validation.
+- MRT3 generates new accompaniment conditioned on the input, not an exact audio passthrough. MRT2 is a style/MIDI-conditioned generator, not a frame-by-frame audio transformation model.
+- Offline DAW rendering, production multi-instance scheduling, measured end-to-end latency, broad ASIO/WASAPI and DAW compatibility, and a self-contained installer are not yet supported or validated.
 
-## Quickstart on Apple Silicon
+## Build on Windows
 
-```bash
-# Install uv if you haven't and create a venv
-curl -LsSf https://astral.sh/uv/install.sh | sh
-uv venv --python 3.12
-source .venv/bin/activate
+### Requirements
 
-# Install dependencies (Python dev)
-uv pip install "magenta-rt[mlx]"
+- Windows 10/11 x64 and an NVIDIA RTX 40-series GPU (RTX 4060 8 GB is the test hardware).
+- NVIDIA driver compatible with CUDA 12.8, 32 GB system RAM recommended for development.
+- Visual Studio 2022 with Desktop development with C++, MSVC v143 and Windows SDK.
+- CMake 3.27+, Git and Python 3.12 x64.
+- A D: drive with sufficient space for the checkout, dependencies, caches and model checkpoints.
 
-# Download resources: style model and codec model
-# (i.e., MusicCoCa and SpectroStream)
-mrt models init
-# Download the streaming model you want to use
-mrt models download
-# Generate 4 seconds of music (change to `mrt2_small` for small model)
-mrt mlx generate --prompt "disco funk" --duration 4.0 --model=mrt2_base
+From PowerShell:
 
-# Audio-to-audio: generate an accompaniment for a track (see docs/audio_to_audio.md)
-mrt models init --a2a
-mrt models download mrt3_base --a2a
-mrt mlx generate --model=mrt3_base --input-audio song.wav --prompt "flute" --role bass -o out.wav
-```
+~~~powershell
+Set-Location D:\
+git clone --branch windows-juce-port https://github.com/lats/magenta-realtime_win_port-AI-Assisted.git
+Set-Location .\magenta-realtime_win_port-AI-Assisted
+.\windows\scripts\setup-worker.ps1
+.\windows\scripts\build.ps1
+~~~
 
-### Python Development
+Download model checkpoints and optional MusicCoCa resources separately according to the [Windows development guide](https://github.com/lats/magenta-realtime_win_port-AI-Assisted/blob/windows-juce-port/windows/README.md#4-download-weights-separately). Start with the Echo worker before testing a CUDA model.
 
-For local development, clone the repo instead of installing from PyPI:
+### Outputs
 
-```bash
-git clone https://github.com/magenta/magenta-realtime.git
-cd magenta-realtime
-uv pip install -e ".[mlx]"
-```
+~~~text
+windows/build/MRTWindows_artefacts/Release/Standalone/
+windows/build/MRTWindows_artefacts/Release/VST3/
+~~~
 
-### C++ App Development
+The standalone executable and VST3 bundle use the built checkout's local Python virtual environment. The INI-based launch path is designed to work without a preactivated PowerShell environment. A moved checkout needs a rebuild; the binaries are not a self-contained distribution. Copy the full VST3 bundle to a D: plugin scan directory supported by your DAW.
 
-To get started building C++ apps, perform the following setup:
+### Configurable storage
 
-```bash
-# Install dependencies
-uv pip install "cmake<3.28"
-cmake . -B build
+Edit the locally generated, untracked **windows/mrt-storage.ini** (also accessible via **Edit storage INI** in the application):
 
-# Build hello_mrt2, a basic command-line interface (MRT2)
-cmake --build build --target hello_mrt2 -j10
-./build/examples/hello_mrt2/hello_mrt2 \
-    ~/Documents/Magenta/magenta-rt-v3/models/mrt2_base/mrt2_base.mlxfn \
-    ~/Documents/Magenta/magenta-rt-v3/resources \
-    100 \
-    --prompt "ambient pads with sub bass"
+~~~ini
+[storage]
+data_root = D:\MagentaRTWindows
+~~~
 
-# Build and install the MRT3 - Hello A2A app (MRT3) to ~/Applications
-cmake --build build --target deploy_mrt3_hello_a2a -j10
-```
+The default is a MagentaRTWindows directory beside the checkout. Model data, project caches, logs, temporary data and standalone settings are routed underneath this root. Restart the application and workers after changing it. Existing files are not automatically moved. This is a D:-only project storage policy, not a guarantee that Windows, GPU drivers or the DAW never write their own files elsewhere.
 
-See the full documentation:
+## Project structure
 
-- [Installation](docs/installation.md)
-- [Models & checkpoints](docs/models.md)
-- [Inference](docs/inference.md)
-- [Audio-to-audio](docs/audio_to_audio.md)
-- [Apps](docs/apps/index.md)
-- [Exporting models](docs/exporting.md)
-- [Latency benchmark](docs/benchmark.md)
-- [Testing](docs/testing.md)
+- [windows/](https://github.com/lats/magenta-realtime_win_port-AI-Assisted/tree/windows-juce-port/windows) — Windows host, worker, scripts, tests and development guide.
+- [core/](core/) — upstream C++ engine and portable algorithms.
+- [magenta_rt/](magenta_rt/) — original JAX/MLX Python library.
+- [examples/](examples/) — upstream sample apps (including Apple targets).
+- [docs/](docs/) — original upstream documentation.
 
-## Other resources
+The upstream root CMake build and Apple targets remain separate; Windows-specific builds use windows/CMakeLists.txt.
 
-- [MRT2 Get Started](https://magenta.withgoogle.com/mrt2)
-- [MRT2 Blog Post](https://magenta.withgoogle.com/magenta-realtime-2)
-- [MRT2 Hugging Face](https://huggingface.co/google/magenta-realtime-2)
-- [MRT3 Get Started](https://magenta.withgoogle.com/mrt3)
-- [MRT3 Blog Post](https://magenta.withgoogle.com/magenta-realtime-3)
-- [MRT3 Hugging Face](https://huggingface.co/google/magenta-realtime-3)
+## Upstream acknowledgements and resources
+
+Credit goes to the original Magenta RealTime authors and contributors, and the maintainers of the PyTorch port. This fork adapts their work for Windows; it does not claim authorship or ownership of the original models.
+
+- [Official Magenta RealTime repository and original README](https://github.com/magenta/magenta-realtime)
+- [Official MRT2](https://magenta.withgoogle.com/mrt2) and [MRT3](https://magenta.withgoogle.com/mrt3) apps and project information
+- [Upstream documentation](https://magenta.github.io/magenta-realtime/)
+- [MRT2 model weights/card](https://huggingface.co/google/magenta-realtime-2) and [MRT3 model weights/card](https://huggingface.co/google/magenta-realtime-3)
+- [PyTorch implementation](https://github.com/multimodalart/magenta-realtime-torch)
+- [JUCE](https://github.com/juce-framework/JUCE) and [SpeexDSP](https://github.com/xiph/speexdsp)
 
 ## License
 
-The code is licensed under [Apache 2.0](LICENSE) and the model weights under
-[Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/legalcode).
-See the terms of use in the model cards ([MRT2](MODEL-MRT2.md#terms-of-use),
-[MRT3](MODEL-MRT3.md#terms-of-use)).
+Original and contributed project code is licensed under [Apache 2.0](LICENSE). The upstream model weights are licensed under [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/legalcode); review their model cards and usage terms ([MRT2](MODEL-MRT2.md#terms-of-use), [MRT3](MODEL-MRT3.md#terms-of-use)). JUCE, SpeexDSP, PyTorch and other dependencies carry separate licensing terms; review these before any redistribution.
 
-## Citing this work
+## Citing the original work
 
-Please cite our previous [technical report](https://arxiv.org/abs/2508.04651):
+Please cite the original Magenta RealTime authors' [technical report](https://arxiv.org/abs/2508.04651).
 
 **BibTeX:**
 
