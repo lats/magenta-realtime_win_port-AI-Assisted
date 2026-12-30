@@ -26,6 +26,7 @@ public:
         roleParam = parameters.getRawParameterValue("mrt3Role");
         gateParam = parameters.getRawParameterValue("mrt3Gate");
         gateDbParam = parameters.getRawParameterValue("mrt3GateDb");
+        inputStyleParam = parameters.getRawParameterValue("mrt2InputStyle");
     }
     ~Processor() override {
         stopTimer();
@@ -51,10 +52,12 @@ public:
         layout.add(std::make_unique<juce::AudioParameterChoice>(
             juce::ParameterID{"mrt3Role", 1}, "MRT3 Role", roleNames(), 0));
         layout.add(std::make_unique<juce::AudioParameterBool>(
-            juce::ParameterID{"mrt3Gate", 1}, "MRT3 Input gate", true));
+            juce::ParameterID{"mrt3Gate", 1}, "Input gate", true));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
-            juce::ParameterID{"mrt3GateDb", 1}, "MRT3 Gate threshold",
+            juce::ParameterID{"mrt3GateDb", 1}, "Input Gate threshold",
             juce::NormalisableRange<float>(-90.f, -30.f, 1.f), -60.f));
+        layout.add(std::make_unique<juce::AudioParameterBool>(
+            juce::ParameterID{"mrt2InputStyle", 1}, "MRT2 Capture input style", false));
         return layout;
     }
 
@@ -128,6 +131,7 @@ public:
         tree.setProperty("mrt3Role", static_cast<int>(roleParam->load()), nullptr);
         tree.setProperty("mrt3Gate", gateParam->load() >= 0.5f, nullptr);
         tree.setProperty("mrt3GateDb", gateDbParam->load(), nullptr);
+        tree.setProperty("mrt2InputStyle", inputStyleParam->load() >= 0.5f, nullptr);
         tree.setProperty("prebufferFrames", bridge.prebufferFrames(), nullptr);
         juce::MemoryOutputStream stream(dest, false);
         tree.writeToStream(stream);
@@ -146,6 +150,7 @@ public:
         restoreParameter("mrt3Role", static_cast<float>(tree.getProperty("mrt3Role", 0)), 0.f);
         restoreParameter("mrt3Gate", static_cast<bool>(tree.getProperty("mrt3Gate", true)) ? 1.f : 0.f, 1.f);
         restoreParameter("mrt3GateDb", static_cast<float>(tree.getProperty("mrt3GateDb", -60.0)), -60.f);
+        restoreParameter("mrt2InputStyle", static_cast<bool>(tree.getProperty("mrt2InputStyle", false)) ? 1.f : 0.f, 0.f);
         applyRealtimeParameters();
         bridge.setPrebufferFrames(static_cast<int>(tree.getProperty("prebufferFrames", 2)));
         triggerAsyncUpdate();
@@ -205,6 +210,7 @@ private:
         bridge.setGain(gainParam->load());
         bridge.setMrt3Controls(audioCfgParam->load(), static_cast<int>(roleParam->load()) - 1,
                                gateParam->load() >= 0.5f, gateDbParam->load());
+        bridge.setMrt2InputStyle(inputStyleParam->load() >= 0.5f);
     }
     void restoreParameter(const char* id, float value, float fallback) {
         if (auto* p = parameters.getParameter(id)) {
@@ -222,12 +228,13 @@ private:
     std::atomic<float>* roleParam = nullptr;
     std::atomic<float>* gateParam = nullptr;
     std::atomic<float>* gateDbParam = nullptr;
+    std::atomic<float>* inputStyleParam = nullptr;
 };
 
 class Editor final : public juce::AudioProcessorEditor, private juce::Timer {
 public:
     explicit Editor(Processor& p) : AudioProcessorEditor(p), processor(p) {
-        setSize(720, 692);
+        setSize(720, 722);
         title.setText("Magenta RealTime - Windows", juce::dontSendNotification);
         title.setFont(juce::Font(juce::FontOptions(22.0f)));
         title.setColour(juce::Label::textColourId, juce::Colours::white);
@@ -276,7 +283,9 @@ public:
         role.addItemList(Processor::roleNames(), 1);
         addAndMakeVisible(roleLabel);
         addAndMakeVisible(role);
-        gate.setButtonText("MRT3 input gate (mute generation during silence)");
+        gate.setButtonText("Input gate (MRT2: audio or MIDI; MRT3: audio)");
+        inputStyle.setButtonText("MRT2 capture input style (10 s, replaces prompt)");
+        addAndMakeVisible(inputStyle);
         addAndMakeVisible(gate);
         addAndMakeVisible(inputLevel);
         prebufferLabel.setText("Output buffer", juce::dontSendNotification);
@@ -309,6 +318,7 @@ public:
         gateDbAttachment = std::make_unique<APVTS::SliderAttachment>(p.parameters, "mrt3GateDb", gateDb);
         roleAttachment = std::make_unique<APVTS::ComboBoxAttachment>(p.parameters, "mrt3Role", role);
         gateAttachment = std::make_unique<APVTS::ButtonAttachment>(p.parameters, "mrt3Gate", gate);
+        inputStyleAttachment = std::make_unique<APVTS::ButtonAttachment>(p.parameters, "mrt2InputStyle", inputStyle);
         prompt.onTextChange = [this] { promptDirty = true; applyPromptButton.setEnabled(true); };
         const auto commitPrompt = [this] {
             processor.bridge.setPrompt(prompt.getText().toStdString());
@@ -350,6 +360,7 @@ public:
         row(r, gainLabel, gain);
         row(r, prebufferLabel, prebuffer);
         midi.setBounds(r.removeFromTop(30));
+        inputStyle.setBounds(r.removeFromTop(30));
         row(r, audioCfgLabel, audioCfg);
         row(r, roleLabel, role);
         gate.setBounds(r.removeFromTop(30));
@@ -427,14 +438,14 @@ private:
     juce::ComboBox prebuffer, workerSelect, role;
     juce::TextEditor prompt;
     juce::Slider temperature, topK, gain, audioCfg, gateDb;
-    juce::ToggleButton midi, gate;
+    juce::ToggleButton midi, gate, inputStyle;
     juce::TextButton connect, applyPromptButton, workerButton, copyLogPath;
     bool promptDirty = false;
     // Attachments are destroyed before their controls.
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> temperatureAttachment, topKAttachment, gainAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> audioCfgAttachment, gateDbAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> roleAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> midiAttachment, gateAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> midiAttachment, gateAttachment, inputStyleAttachment;
 };
 
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor(*this); }

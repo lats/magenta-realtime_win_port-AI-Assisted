@@ -938,8 +938,8 @@ which resets on a new connection. Disconnect can cancel a pending socket
 transfer, even if the user immediately reconnects. A server still
 computing a frame may take time before it can accept the new session.
 
-Temperature, Top K, MRT2 MIDI conditioning, Volume, MRT3 Audio CFG, role,
-input gate and gate threshold have stable
+Temperature, Top K, MRT2 MIDI conditioning and input style capture, Volume,
+MRT3 Audio CFG, role, shared input gate and gate threshold have stable
 JUCE VST3 parameter IDs, editor attachments, and audio-block atomic
 snapshots. Existing saved state remains readable. Prompt changes are
 committed by Apply or Enter rather than embedding every keystroke;
@@ -953,6 +953,61 @@ Offline/faster-than-real-time render is explicitly unsupported: the
 processor disconnects and outputs silence if the DAW marks processing
 non-real-time. Capture/record in real time instead. Live VST3 host
 automation and PDC must be tested in the actual DAW.
+
+## MRT2 gate and input-reference style capture
+
+MRT2 Small and Base are **style/MIDI-conditioned music generators**, not
+the frame-to-frame audio-to-audio model used by MRT3. Previously the
+host's audio frames only clocked MRT2 generation. This caused seemingly
+unrelated, autonomous music even when the input was silent.
+
+- **Input gate** is shared by MRT2 and MRT3 and defaults on at -60 dBFS.
+  In MRT2, an above-threshold stereo RMS input OR a MIDI onset/sustain
+  (when MRT2 MIDI conditioning is enabled) opens it. After 200 ms without
+  either, the worker fades and returns silence. The model still advances
+  its internal state, including the CUDA graph warmup; this is output
+  gating, not an MRT2 force-silence token feature. Disable the gate for
+  intentional prompt-only/free-running generation.
+- Audio-triggered generation with no captured reference still does NOT
+  condition the output on the audio content. Use **MRT2 capture input
+  style (10 s, replaces prompt)** for that. Supply a continuous reference
+  you are permitted to use. The worker waits for signal, collects ten
+  seconds of contiguous audio in RAM (at least one second above the
+  threshold), converts it to 16 kHz mono using a low-pass FIR, and uses
+  the pinned MusicCoCa audio tower to produce twelve style tokens.
+  The style reference replaces the text prompt and does not replace
+  MIDI conditioning. It is a one-shot musical style embedding, not
+  note-by-note transcription or low-latency audio-to-audio transformation.
+- Output is muted while capturing or encoding, even if the input gate
+  is disabled. Status shows progress, ready, or missing assets/failure.
+  The CPU embedding runs on one background thread while GPU generation
+  continues silently. It can still contend for CPU/RAM. Capture and
+  tokens are session-local, and are never saved to disk; toggle the
+  capture checkbox off then on (or reconnect) to recapture. An in-flight
+  CPU job may finish before the next capture is embedded, but its old
+  result cannot affect a newer session. Manual Ctrl+C during CPU
+  embedding may wait for that job to finish; a managed worker can be stopped.
+- Neither the worker nor the host automatically downloads the audio
+  tower. In addition to the existing text resources, the pinned fork's
+  local loader expects these two files. If absent, acquire them from the
+  same trusted MusicCoCa repository, subject to its terms (availability
+  must be verified by the download; no alternative provider is assumed):
+
+```powershell
+. .\windows\scripts\use-storage.ps1
+& $Py -c "from huggingface_hub import hf_hub_download; [hf_hub_download('magenta-torch/magenta-rt-musiccoca-torch', f, local_dir=r'$Style') for f in ['text_encoder.pt','quantizer.pt','spm.model','music_encoder.pt','mel_params.npz']]"
+```
+
+The optional protocol extension is
+`"mrt2":{"silence_gate":true,"gate_db":-60,"input_style":false}`.
+Legacy manual clients and benchmarks that omit it retain free-running
+generation. New hosts send both model-specific objects; the worker
+uses only its own model's controls. Echo ignores both objects.
+The original parameter IDs for the shared gate are preserved for
+saved VST3 sessions. Audio-reference capture is experimental: the
+pinned loader's interface and CPU/RAM-only orchestration are tested
+with synthetic input and mock embedding, but acoustic quality and
+live GPU timing require validation on Windows hardware.
 
 ## MRT3 input conditioning and silence
 
@@ -976,7 +1031,7 @@ Even greedy generation can sound different from the input.
   prompt and Apply to isolate audio conditioning.
 - **MRT3 role** optionally conditions generation toward bass, drums,
   other instruments or combinations; Any leaves role unconditioned.
-- **MRT3 input gate** defaults on in the host, with a -60 dBFS
+- **Input gate** defaults on in the host, with a -60 dBFS
   threshold. It measures post-SRC, stereo 40 ms RMS, not the UI's
   peak meter. After 200 ms below threshold it requests silence tokens
   and mutes the returned audio (5 ms transition ramp). The model and
@@ -987,7 +1042,7 @@ Even greedy generation can sound different from the input.
   `"mrt3":{"audio_cfg":1.2,"role":-1,"silence_gate":true,"gate_db":-60}`.
   Role -1 is unconditioned; 0..6 follow the pinned fork ROLE_NAMES order.
   Older manual clients and smoke tests that omit this object keep
-  upstream audio CFG 0.6 and no gate; Echo and MRT2 never use the gate.
+  upstream audio CFG 0.6 and no gate. Echo always ignores the gate.
   Rebuild the host and update the worker together. An older external
   worker ignores the extension, including the input gate.
 
@@ -1120,8 +1175,8 @@ loading, real-time Base and end-to-end audio latency remain to be validated.
    hosts. Replace unauthenticated loopback transport with authenticated
    per-session transport, add automatic recovery and a proper
    multi-instance/GPU sharing policy.
-5. Extend parameter automation and add remaining conditioning (style audio,
-   style/role CFG, mirror/other MRT3 controls), MIDI timing, a dedicated instrument target if
+5. Validate MRT2 audio-reference capture and add remaining conditioning
+   (live style audio, style/role CFG, mirror/other MRT3 controls), MIDI timing, a dedicated instrument target if
    needed, model/resource management and installers. Existing upstream examples
    and UI are not yet feature-equivalent.
 6. Run long GPU stress tests, DAW compatibility checks and licensing review

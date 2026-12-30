@@ -185,7 +185,9 @@ void testInputMeterAndControls() {
     bridge->processAudio(nullptr, nullptr, l.data(), r.data(), 32);
     CHECK(bridge->inputPeak() < 0.5f && bridge->inputPeak() > 0.f);
     bridge->setMrt3Controls(1.7f, 3, false, -50.f);
+    bridge->setMrt2InputStyle(true);
     const auto c = bridge->controls();
+    CHECK(c.mrt2InputStyle);
     CHECK(c.mrt3AudioCfg == 1.7f && c.mrt3Role == 3 && !c.mrt3Gate && c.mrt3GateDb == -50.f);
     bridge->shutdown();
     CHECK(bridge->inputPeak() == 0.f);

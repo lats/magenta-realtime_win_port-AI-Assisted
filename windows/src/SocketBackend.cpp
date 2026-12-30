@@ -63,6 +63,12 @@ void SocketBackend::process(const FrameRequest& req, AudioFrame& result, Session
     a2a->setProperty("silence_gate", req.controls.mrt3Gate);
     a2a->setProperty("gate_db", req.controls.mrt3GateDb);
     metadata->setProperty("mrt3", mrt3);
+    auto mrt2 = juce::var(new juce::DynamicObject());
+    auto* m2 = mrt2.getDynamicObject();
+    m2->setProperty("silence_gate", req.controls.mrt3Gate);
+    m2->setProperty("gate_db", req.controls.mrt3GateDb);
+    m2->setProperty("input_style", req.controls.mrt2InputStyle);
+    metadata->setProperty("mrt2", mrt2);
     juce::Array<juce::var> notes;
     for (int note : req.notes) notes.add(note);
     metadata->setProperty("notes", juce::var(notes));
@@ -89,7 +95,9 @@ void SocketBackend::process(const FrameRequest& req, AudioFrame& result, Session
         throw std::runtime_error("Invalid worker response sequence.");
     if (!static_cast<bool>(decoded.getProperty("ok", false)))
         throw std::runtime_error(decoded.getProperty("error", "Worker error").toString().toStdString());
-    detail_ = "Streaming: " + decoded.getProperty("model", "unknown").toString().toStdString();
+    const auto status = decoded.getProperty("status", {}).toString();
+    detail_ = status.isNotEmpty() ? status.toStdString()
+        : "Streaming: " + decoded.getProperty("model", "unknown").toString().toStdString();
     transfer(*socket_, result.data(), sizeof(result), true, stop, deadline);
 }
 

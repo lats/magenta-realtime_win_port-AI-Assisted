@@ -62,7 +62,7 @@ int main() {
     juce::ScopedJuceInitialiser_GUI init;
     std::unique_ptr<juce::AudioProcessor> processor(createPluginFilter());
     CHECK(processor != nullptr);
-    CHECK(processor->getParameters().size() == 8);
+    CHECK(processor->getParameters().size() == 9);
     processor->setRateAndBufferSizeDetails(48000, 512);
     processor->prepareToPlay(48000, 512);
     CHECK(processor->getLatencySamples() == 5760);
@@ -79,7 +79,10 @@ int main() {
     auto* role = parameter(*processor, "mrt3Role");
     auto* gate = parameter(*processor, "mrt3Gate");
     auto* gateDb = parameter(*processor, "mrt3GateDb");
-    CHECK(gain && temperature && topK && midi && cfg && role && gate && gateDb);
+    auto* inputStyle = parameter(*processor, "mrt2InputStyle");
+    CHECK(gain && temperature && topK && midi && cfg && role && gate && gateDb && inputStyle);
+    CHECK(inputStyle->getValue() == 0.f);
+    inputStyle->setValueNotifyingHost(1.f);
     CHECK(std::abs(cfg->convertFrom0to1(cfg->getValue()) - 1.2f) < 0.001f);
     CHECK(gate->getValue() == 1.f);
     cfg->setValueNotifyingHost(cfg->convertTo0to1(1.7f));
@@ -101,6 +104,7 @@ int main() {
     role->setValueNotifyingHost(0.f);
     gate->setValueNotifyingHost(1.f);
     gateDb->setValueNotifyingHost(0.f);
+    inputStyle->setValueNotifyingHost(0.f);
     processor->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
     CHECK(std::abs(gain->convertFrom0to1(gain->getValue()) - 0.25f) < 0.001f);
     CHECK(std::abs(temperature->convertFrom0to1(temperature->getValue()) - 1.5f) < 0.001f);
@@ -109,6 +113,7 @@ int main() {
     CHECK(std::abs(cfg->convertFrom0to1(cfg->getValue()) - 1.7f) < 0.001f);
     CHECK(std::abs(role->convertFrom0to1(role->getValue()) - 3.f) < 0.001f);
     CHECK(gate->getValue() == 0.f);
+    CHECK(inputStyle->getValue() == 1.f);
     CHECK(std::abs(gateDb->convertFrom0to1(gateDb->getValue()) + 50.f) < 0.001f);
     // Legacy states are still loadable; missing MRT3 fields get safe defaults.
     juce::ValueTree legacy("MRTWindowsState");
@@ -116,6 +121,7 @@ int main() {
     juce::MemoryOutputStream stream(oldState, false);
     legacy.writeToStream(stream);
     processor->setStateInformation(oldState.getData(), static_cast<int>(oldState.getSize()));
+    CHECK(inputStyle->getValue() == 0.f);
     CHECK(std::abs(cfg->convertFrom0to1(cfg->getValue()) - 1.2f) < 0.001f);
     CHECK(gate->getValue() == 1.f);
 

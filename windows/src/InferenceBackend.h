@@ -22,7 +22,8 @@ struct Controls {
     float mrt3AudioCfg = 1.2f;
     int mrt3Role = -1; // -1 = unconditioned, otherwise upstream ROLE_NAMES index
     bool mrt3Gate = true;
-    float mrt3GateDb = -60.f;
+    float mrt3GateDb = -60.f; // shared gate threshold; historical field name
+    bool mrt2InputStyle = false;
 };
 
 struct FrameRequest {

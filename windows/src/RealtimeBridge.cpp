@@ -93,6 +93,7 @@ void RealtimeBridge::setControls(Controls c) {
     setPrompt(std::move(c.prompt));
     setRealtimeControls(c.temperature, c.topK, c.midi);
     setMrt3Controls(c.mrt3AudioCfg, c.mrt3Role, c.mrt3Gate, c.mrt3GateDb);
+    setMrt2InputStyle(c.mrt2InputStyle);
 }
 void RealtimeBridge::setPrompt(std::string prompt) {
     prompt.resize(std::min(prompt.size(), size_t{4096}));
@@ -113,7 +114,8 @@ void RealtimeBridge::setMrt3Controls(float audioCfg, int role, bool gate, float 
 Controls RealtimeBridge::controls() const {
     std::lock_guard lock(controlsMutex_);
     return {prompt_, temperature_.load(), topK_.load(), midi_.load(),
-            mrt3AudioCfg_.load(), mrt3Role_.load(), mrt3Gate_.load(), mrt3GateDb_.load()};
+            mrt3AudioCfg_.load(), mrt3Role_.load(), mrt3Gate_.load(), mrt3GateDb_.load(),
+            mrt2InputStyle_.load()};
 }
 void RealtimeBridge::setDetail(std::string s) {
     std::lock_guard lock(detailMutex_);

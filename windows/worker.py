@@ -61,17 +61,32 @@ def mrt3_controls(meta):
     return float(cfg), None if role == -1 else role, gate, float(gate_db)
 
 
-class MRT3InputGate:
+def mrt2_controls(meta):
+    """Optional host extension; legacy/manual inference stays free-running."""
+    ext = meta.get("mrt2", {})
+    if not isinstance(ext, dict):
+        raise ValueError("Invalid mrt2 controls")
+    gate = ext.get("silence_gate", False)
+    gate_db = ext.get("gate_db", -60.0)
+    reference = ext.get("input_style", False)
+    if type(gate) is not bool or type(reference) is not bool:
+        raise ValueError("Invalid mrt2 silence_gate or input_style")
+    if type(gate_db) not in (float, int) or not math.isfinite(gate_db) or not -90 <= gate_db <= -30:
+        raise ValueError("Invalid mrt2 gate_db")
+    return gate, float(gate_db), reference
+
+
+class InputGate:
     """40 ms input RMS gate with 200 ms hold and session-local state."""
     def __init__(self):
         self.remaining = 0
         self.was_open = None
 
-    def update(self, enabled, rms, threshold_db):
+    def update(self, enabled, rms, threshold_db, midi_active=False):
         if not enabled:
             self.remaining = 0
             opened = True
-        elif rms >= 10.0 ** (threshold_db / 20.0):
+        elif midi_active or rms >= 10.0 ** (threshold_db / 20.0):
             self.remaining = 5
             opened = True
         elif self.remaining > 0:
@@ -105,6 +120,7 @@ def validate(meta):
     ):
         raise ValueError("Invalid MIDI notes")
     mrt3_controls(meta)
+    mrt2_controls(meta)
 
 
 def read_request(sock):
@@ -266,10 +282,29 @@ class MRT2(TorchAdapter):
                 self.name = args.model + " (streaming eager)"
         else:
             self.name = args.model + " (eager reference)"
+        from mrt2_reference import InputStyleCapture
+        self.reference = InputStyleCapture(self.np, self.check_reference_resources,
+                                           self.embed_reference)
         self.report_cuda_memory("MRT2 ready")
+
+    def check_reference_resources(self):
+        require_files(self.args.musiccoca_dir, ["text_encoder.pt", "quantizer.pt", "spm.model",
+                                               "music_encoder.pt", "mel_params.npz"])
+
+    def embed_reference(self, mono_16k):
+        # Deliberately separate from the live text encoder, and CPU-only.
+        # Local resource_dir prevents the pinned fork from downloading anything.
+        from magenta_rt.torch.musiccoca import MusicCoCa
+        self.check_reference_resources()
+        model = MusicCoCa(resource_dir=str(self.args.musiccoca_dir), device="cpu")
+        return model.tokenize(model.embed_audio(mono_16k, 16000)).tolist()
 
     def reset(self):
         self.state = None
+        self.input_gate = InputGate()
+        self.output_was_open = None
+        self.reference.reset()
+        self.status = ""
         if self.stream is not None:
             self.stream.reset()
 
@@ -279,24 +314,59 @@ class MRT2(TorchAdapter):
         self.report_cuda_memory("MRT2 session ended")
 
     def process(self, meta, pcm):
-        # MRT2 is note/style-to-audio; PCM only clocks the session.
+        gate, gate_db, reference = mrt2_controls(meta)
+        frame = None
+        rms = 0.0
+        if gate or reference:
+            frame = self.np.frombuffer(pcm, dtype="<f4").reshape(FRAME_SAMPLES, 2)
+            frame = self.np.clip(self.np.nan_to_num(frame, nan=0, posinf=0, neginf=0), -1, 1)
+            rms = float(self.np.sqrt(self.np.mean(frame * frame)))
+        midi_active = gate and any(note in (1, 2) for note in meta["notes"])
+        opened, _ = self.input_gate.update(gate, rms, gate_db, midi_active)
+        tokens, status = self.reference.update(reference, frame, rms, gate_db)
+        # Reference mode replaces the prompt; never play unconditioned audio
+        # while waiting for the capture/embedding, even with the gate disabled.
+        opened = opened and (not reference or tokens is not None)
+        self.status = ("MRT2: " + status if reference else
+                       "MRT2: input/MIDI gate closed" if gate and not opened else "")
+        if reference and tokens is not None and not opened:
+            self.status += " (gate closed)"
+        previous = self.output_was_open
+        self.output_was_open = opened
+
+        def style():
+            return tokens if reference else self.style(meta["prompt"])
+
+        def gate_output(encoded):
+            if not opened and not previous:
+                return bytes(FRAME_BYTES)
+            if (opened and previous is False) or (not opened and previous):
+                wav = self.np.frombuffer(encoded, dtype="<f4").reshape(FRAME_SAMPLES, 2).copy()
+                start, end = (0, 1) if opened else (1, 0)
+                wav[:240] *= self.np.linspace(start, end, 240, dtype=self.np.float32)[:, None]
+                if not opened:
+                    wav[240:] = 0
+                return wav.tobytes()
+            return encoded
+
+        # Continue advancing history/codec and graph warmup while muted.
+        # Unlike MRT3, MRT2 has no graph-safe force-silence token control.
         with self.torch.no_grad():
             if self.stream is None:
                 audio, self.state = self.model.generate(
-                    style=self.style(meta["prompt"]),
-                    notes=meta["notes"], frames=1, seed=self.args.seed,
+                    style=style(), notes=meta["notes"], frames=1, seed=self.args.seed,
                     temperature=meta["temperature"], top_k=meta["top_k"], state=self.state,
                 )
-                return self.encode(audio)
+                return gate_output(self.encode(audio))
 
-            style = self.stream.stage("style", lambda: self.style(meta["prompt"]))
-            audio = self.stream.frame(style, meta["notes"], meta["temperature"], meta["top_k"])
+            style_tokens = self.stream.stage("style", style)
+            audio = self.stream.frame(style_tokens, meta["notes"], meta["temperature"], meta["top_k"])
 
             def encode_pcm():
                 wav = audio[0].float().cpu().numpy()
                 # Match upstream generate()'s gain, rounding and PCM scaling.
                 i16 = self.float_to_int16(wav)
-                return self.encode(i16.astype(self.np.float32) / 32768.0)
+                return gate_output(self.encode(i16.astype(self.np.float32) / 32768.0))
 
             result = self.stream.stage("pcm", encode_pcm)
             self.stream.finish_frame()
@@ -528,7 +598,7 @@ class MRT3(TorchAdapter):
         self.engine.reset()
         self.engine.set_controls(seed=self.args.seed)
         self.last_controls = None
-        self.input_gate = MRT3InputGate()
+        self.input_gate = InputGate()
         if self.encoder_graph:
             self.encoder_graph.reset()
         if self.decoder_graph:
@@ -606,7 +676,10 @@ def serve_connection(sock, backend):
             reply(sock, {"seq": seq if type(seq) is int else -1,
                          "ok": False, "error": str(exc)[:4096]})
             raise
-        reply(sock, {"seq": seq, "ok": True, "model": backend.name}, audio)
+        response = {"seq": seq, "ok": True, "model": backend.name}
+        if getattr(backend, "status", ""):
+            response["status"] = backend.status
+        reply(sock, response, audio)
 
 
 def main():
@@ -697,35 +770,41 @@ def main():
     if args.profile and (args.model == "echo" or (args.model.startswith("mrt2_") and args.mrt2_mode == "reference")):
         parser.error("--profile requires MRT2 streaming/graph or MRT3 mode")
     backend = Echo() if args.model == "echo" else MRT3(args) if args.model == "mrt3" else MRT2(args)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind((HOST, args.port))
-        listener.listen(1)
-        listener.settimeout(SOCKET_POLL_INTERVAL)
-        actual_port = listener.getsockname()[1]
-        print(f"{backend.name}: listening on {HOST}:{actual_port} (one client at a time)", flush=True)
-        if args.ready_file is not None:
-            # Exclusive creation: the host assigns a unique path and verifies PID.
-            # A reader seeing a partially written JSON document retries on its next poll.
-            with args.ready_file.open("x", encoding="utf-8") as marker:
-                json.dump({"pid": os.getpid(), "port": actual_port,
-                           "model": args.model, "actual_model": backend.name}, marker)
-                marker.flush()
-        while True:
-            try:
-                conn, addr = listener.accept()
-            except socket.timeout:
-                continue
-            with conn:
-                print(f"Client connected: {addr}", flush=True)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind((HOST, args.port))
+            listener.listen(1)
+            listener.settimeout(SOCKET_POLL_INTERVAL)
+            actual_port = listener.getsockname()[1]
+            print(f"{backend.name}: listening on {HOST}:{actual_port} (one client at a time)", flush=True)
+            if args.ready_file is not None:
+                # Exclusive creation: the host assigns a unique path and verifies PID.
+                # A reader seeing a partially written JSON document retries on its next poll.
+                with args.ready_file.open("x", encoding="utf-8") as marker:
+                    json.dump({"pid": os.getpid(), "port": actual_port,
+                               "model": args.model, "actual_model": backend.name}, marker)
+                    marker.flush()
+            while True:
                 try:
-                    serve_connection(conn, backend)
-                except (EOFError, OSError, ValueError, RuntimeError) as exc:
-                    print(f"Session ended: {exc}", flush=True)
-                finally:
-                    report = getattr(backend, "report_session", None)
-                    if report is not None:
-                        report()
-                print("Client disconnected.", flush=True)
+                    conn, addr = listener.accept()
+                except socket.timeout:
+                    continue
+                with conn:
+                    print(f"Client connected: {addr}", flush=True)
+                    try:
+                        serve_connection(conn, backend)
+                    except (EOFError, OSError, ValueError, RuntimeError) as exc:
+                        print(f"Session ended: {exc}", flush=True)
+                    finally:
+                        report = getattr(backend, "report_session", None)
+                        if report is not None:
+                            report()
+                    print("Client disconnected.", flush=True)
+    finally:
+        if isinstance(backend, MRT2):
+            if backend.reference.future is not None and not backend.reference.future.done():
+                print("Waiting for the CPU reference encoder to finish...", flush=True)
+            backend.reference.close()
 
 
 if __name__ == "__main__":

@@ -56,6 +56,13 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(self.send(mrt3=dict(audio_cfg=1.2, role=3,
                              silence_gate=True, gate_db=-60))["ok"])
 
+    def test_mrt2_extension_echo_unchanged(self):
+        self.assertTrue(self.send(mrt2=dict(silence_gate=True, gate_db=-60,
+                                          input_style=True))["ok"])
+
+    def test_invalid_mrt2_controls(self):
+        self.assertFalse(self.send(mrt2=dict(input_style=1))["ok"])
+
     def test_invalid_mrt3_controls(self):
         self.assertFalse(self.send(mrt3=dict(role=7))["ok"])
 
@@ -79,6 +86,104 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.client.recv(1), b"")
         self.thread.join(2)
         self.assertIsInstance(self.errors[0], EOFError)
+
+
+class MRT2ControlTests(unittest.TestCase):
+    def test_legacy_defaults_and_validation(self):
+        self.assertEqual(worker.mrt2_controls({}), (False, -60.0, False))
+        self.assertEqual(worker.mrt2_controls({"mrt2": {"silence_gate": True,
+                         "input_style": True, "gate_db": -50}}), (True, -50.0, True))
+        for ext in (None, [], {"silence_gate": 1}, {"input_style": 0},
+                    {"gate_db": float("nan")}, {"gate_db": -10}):
+            with self.subTest(ext=ext), self.assertRaises(ValueError):
+                worker.mrt2_controls({"mrt2": ext})
+
+    def test_midi_opens_gate_without_pcm(self):
+        gate = worker.InputGate()
+        self.assertEqual(gate.update(True, 0, -60), (False, None))
+        self.assertEqual(gate.update(True, 0, -60, midi_active=True), (True, False))
+        for _ in range(5):
+            self.assertEqual(gate.update(True, 0, -60), (True, True))
+        self.assertEqual(gate.update(True, 0, -60), (False, True))
+
+    def test_mrt2_gate_and_reference_conditioning(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy not installed")
+        from types import SimpleNamespace
+        from contextlib import nullcontext
+
+        class FakeModel:
+            def __init__(self):
+                self.calls = []
+            def generate(self, **kw):
+                self.calls.append(kw)
+                return np.full((worker.FRAME_SAMPLES, 2), 0.5, dtype=np.float32), {}
+
+        class FakeReference:
+            ready = False
+            def reset(self):
+                pass
+            def update(self, enabled, frame, rms, threshold):
+                if not enabled:
+                    return None, ""
+                return ([3] * 12, "ready") if self.ready else (None, "capturing")
+
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                model = FakeModel()
+                backend = worker.MRT2.__new__(worker.MRT2)
+                backend.np = np
+                backend.torch = SimpleNamespace(no_grad=nullcontext)
+                backend.model = model
+                backend.args = SimpleNamespace(seed=0)
+                backend.reference = FakeReference()
+                backend.style = lambda prompt: [7] * 12 if prompt else None
+                backend.stream = None
+                if streaming:
+                    class Tensor:
+                        def __getitem__(self, key): return self
+                        def float(self): return self
+                        def cpu(self): return self
+                        def numpy(self): return np.full((worker.FRAME_SAMPLES, 2), 0.5, dtype=np.float32)
+                    class Stream:
+                        def reset(self): pass
+                        def stage(self, name, fn): return fn()
+                        def frame(self, style, notes, temperature, top_k):
+                            model.calls.append(dict(style=style, notes=notes))
+                            return Tensor()
+                        def finish_frame(self): pass
+                    backend.stream = Stream()
+                    backend.float_to_int16 = lambda wav: (wav * 32768).astype(np.int16)
+                backend.reset()
+                meta = dict(prompt="test", notes=[-1]*128, temperature=0, top_k=1,
+                             mrt2=dict(silence_gate=True, gate_db=-60, input_style=False))
+                silence = bytes(worker.FRAME_BYTES)
+                signal = np.full((worker.FRAME_SAMPLES, 2), 0.1, dtype="<f4").tobytes()
+                def process(pcm):
+                    return np.frombuffer(backend.process(meta, pcm), dtype="<f4")
+                self.assertTrue(np.all(process(silence) == 0))
+                self.assertEqual(process(signal)[-1], 0.5)
+                for _ in range(5):
+                    self.assertEqual(process(silence)[-1], 0.5)
+                self.assertEqual(process(silence)[-1], 0)
+                self.assertTrue(np.all(process(silence) == 0))
+                meta["notes"][60] = 2
+                self.assertEqual(process(silence)[-1], 0.5)
+                self.assertEqual(model.calls[-1]["style"], [7] * 12)
+                # Capture pending: no audible free-run, even with gate off.
+                meta["mrt2"].update(input_style=True, silence_gate=False)
+                self.assertEqual(process(signal)[-1], 0)
+                self.assertTrue(np.all(process(signal) == 0))
+                self.assertIsNone(model.calls[-1]["style"])
+                backend.reference.ready = True
+                self.assertEqual(process(signal)[-1], 0.5)
+                self.assertEqual(model.calls[-1]["style"], [3] * 12)
+                del meta["mrt2"]
+                self.assertEqual(process(silence)[-1], 0.5)
+                self.assertEqual(model.calls[-1]["style"], [7] * 12)
+                self.assertEqual(len(model.calls), 14) # state advanced even while muted
 
 
 class MRT3ControlTests(unittest.TestCase):
@@ -123,7 +228,7 @@ class MRT3ControlTests(unittest.TestCase):
         backend.style = lambda prompt: None
         backend.profile = None
         backend.last_controls = None
-        backend.input_gate = worker.MRT3InputGate()
+        backend.input_gate = worker.InputGate()
         backend.output_scale = 1.0
         silence = bytes(worker.FRAME_BYTES)
         signal = np.tile(np.array([0.1, -0.1], dtype="<f4"),
@@ -153,7 +258,7 @@ class MRT3ControlTests(unittest.TestCase):
         self.assertIsNone(backend.engine.controls["role"])
 
     def test_gate_starts_closed_and_holds_tail(self):
-        gate = worker.MRT3InputGate()
+        gate = worker.InputGate()
         self.assertEqual(gate.update(True, 0.0, -60), (False, None))
         self.assertEqual(gate.update(True, 0.1, -60), (True, False))
         for _ in range(5):

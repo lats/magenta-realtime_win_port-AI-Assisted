@@ -31,6 +31,7 @@ public:
     // Audio-thread-safe parameter updates, no string copying or mutex.
     void setRealtimeControls(float temperature, int topK, bool midi) noexcept;
     void setMrt3Controls(float audioCfg, int role, bool gate, float gateDb) noexcept;
+    void setMrt2InputStyle(bool enabled) noexcept { mrt2InputStyle_.store(enabled); }
     Controls controls() const;
     std::string statusDetail() const;
     void setGain(float gain) noexcept;
@@ -92,7 +93,7 @@ private:
     std::atomic<bool> midi_{false};
     std::atomic<float> mrt3AudioCfg_{1.2f}, mrt3GateDb_{-60.f};
     std::atomic<int> mrt3Role_{-1};
-    std::atomic<bool> mrt3Gate_{true};
+    std::atomic<bool> mrt3Gate_{true}, mrt2InputStyle_{false};
     std::string detail_;
     // Audio callback-only state.
     float smoothedGain_ = 0.0f;
