@@ -96,6 +96,32 @@ void testCancellation() {
     bridge->shutdown();
 }
 
+void testBackpressure() {
+    auto backend = std::make_unique<CancellationBackend>();
+    auto* observed = backend.get();
+    auto bridge = std::make_unique<RealtimeBridge>(std::move(backend));
+    bridge->prepare(48000);
+    bridge->setEnabled(true);
+    CHECK(waitFor([&] { return bridge->state() == RealtimeBridge::State::connected; }));
+    std::array<float, frameSamples> left{}, right{};
+    const auto tick = [&] {
+        bridge->processAudio(nullptr, nullptr, left.data(), right.data(), frameSamples);
+    };
+    tick();
+    CHECK(waitFor([&] { return observed->started.load(); }));
+    // The first inference is deliberately blocked. Two more frames fit in
+    // the input ring; the fourth total frame cannot fit and must be dropped.
+    tick();
+    tick();
+    CHECK(bridge->droppedInputSamples() == 0);
+    tick();
+    CHECK(bridge->droppedInputSamples() > 0);
+    CHECK(bridge->startupLateSamples() > 0);
+    CHECK(bridge->processedFrames() == 0);
+    bridge->shutdown();
+    CHECK(observed->cancelled.load());
+}
+
 void testRateConverter(unsigned rate) {
     RateConverter converter(rate);
     const auto n = converter.hostFrames();
@@ -162,8 +188,12 @@ void testHostRate(int rate) {
         }
         if (f < 3) CHECK(std::all_of(l.begin(), l.end(), [](float x) { return x == 0.f; }));
         if (f >= 3) heard |= l.back() > 0.3f && r.back() < -0.15f;
-        // Simulate a generously paced device without taking real wall-clock 40 ms.
-        std::this_thread::sleep_for(20ms);
+        // This is a functional test, not a wall-clock benchmark. Wait for the
+        // actual committed output after each simulated boundary, rather than
+        // depending on scheduler granularity or a fixed sleep. During the
+        // third startup frame the two-frame output ring is full.
+        const auto expected = static_cast<uint64_t>(f < 2 ? f + 1 : f);
+        CHECK(waitFor([&] { return bridge->processedFrames() >= expected; }));
     }
     CHECK(heard);
     CHECK(bridge->droppedInputSamples() == 0);
@@ -200,6 +230,7 @@ int main() {
         testRateConverter(rate);
     testAliasing();
     testCancellation();
+    testBackpressure();
     for (int rate : {44100, 48000, 96000, 192000}) testHostRate(rate);
     {
         RingBuffer b;
@@ -261,14 +292,15 @@ int main() {
     bridge.noteOn(60); bridge.noteOff(60);
     left.fill(0.4f); right.fill(-0.25f);
     bridge.processAudio(left.data(), right.data(), left.data(), right.data(), frameSamples);
-    CHECK(waitFor([&] { return observed->frames.load() >= 1; }));
+    CHECK(waitFor([&] { return bridge.processedFrames() >= 1; }));
     CHECK(observed->sawOnset.load());
     bool heard = false;
     for (int i = 0; i < 8; ++i) {
         left.fill(0.4f); right.fill(-0.25f);
         bridge.processAudio(left.data(), right.data(), left.data(), right.data(), frameSamples);
         heard = heard || (left.back() > 0.2f && right.back() < -0.1f);
-        std::this_thread::sleep_for(10ms);
+        const auto expected = static_cast<uint64_t>(i == 0 ? 2 : i + 1);
+        CHECK(waitFor([&] { return bridge.processedFrames() >= expected; }));
     }
     CHECK(heard);
     CHECK(observed->sawRelease.load());
@@ -291,20 +323,20 @@ int main() {
         std::array<float, frameSamples> l{}, r{};
         const auto tick = [&] { buffered.processAudio(nullptr, nullptr, l.data(), r.data(), frameSamples); };
         tick();
-        CHECK(waitFor([&] { return buffered.rawPeak() == 2.5f; }));
+        CHECK(waitFor([&] { return buffered.processedFrames() >= 1; }));
+        CHECK(buffered.rawPeak() == 2.5f);
         tick();
         CHECK(waitFor([&] { return observedSource->frames.load() >= 2; }));
         CHECK(l.back() == 0 && r.back() == 0); // first frame alone must not prime
         CHECK(buffered.bufferedMs() == 40);
         observedSource->releaseSecond = true;
         CHECK(waitFor([&] { return buffered.processedFrames() >= 2; }));
-        std::this_thread::sleep_for(10ms);
         bool audible = false;
         for (int i = 0; i < 8; ++i) {
             tick();
             audible |= l.back() > 0.59f && l.back() <= 0.6251f;
             CHECK(std::all_of(r.begin(), r.end(), [](float x) { return x == 0.0f; }));
-            std::this_thread::sleep_for(10ms);
+            CHECK(waitFor([&] { return buffered.processedFrames() >= static_cast<uint64_t>(i + 2); }));
         }
         CHECK(audible);
         CHECK(buffered.clippedSamples() == 0);
@@ -316,7 +348,7 @@ int main() {
             tick();
             atLimit |= l.back() == 1.0f;
             CHECK(std::all_of(l.begin(), l.end(), [](float x) { return std::isfinite(x) && std::abs(x) <= 1.0f; }));
-            std::this_thread::sleep_for(10ms);
+            CHECK(waitFor([&] { return buffered.processedFrames() >= static_cast<uint64_t>(i + 10); }));
         }
         CHECK(atLimit);
         CHECK(buffered.clippedSamples() > 0);

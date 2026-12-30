@@ -283,7 +283,6 @@ void RealtimeBridge::run(std::stop_token stop) {
             maxFrameMs_.store(std::max(maxFrameMs_.load(), elapsed));
             frameMs_ = elapsed;
             if (elapsed > 40.0f) late_.fetch_add(1);
-            processed_.fetch_add(1);
             setDetail(backend_->description());
             if (!cancel.stop_requested()) {
                 float peak = 0.0f;
@@ -294,6 +293,10 @@ void RealtimeBridge::run(std::stop_token stop) {
                 rawPeak_ = peak; // preserve over-range floats until AFTER volume gain
                 output_.write(hostOutput.data(), hostValues);
             }
+            // Publish completion after output is queued, not before. With a
+            // live session, a reader observing this count can rely on the frame
+            // having been committed to the output ring.
+            processed_.fetch_add(1);
         } catch (const std::exception& e) {
             backend_->disconnect();
             open = false;
